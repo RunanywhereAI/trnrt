@@ -51,6 +51,14 @@ def test_loader_refuses_an_unknown_architecture():
         load_model("/nonexistent", cfg, torch.float32, torch.device("cpu"), 64)
 
 
+def test_families_name_modules_that_exist():
+    import importlib.util
+
+    for arch, fam in families.FAMILIES.items():
+        assert arch not in glm5_next.ARCHITECTURES, arch
+        assert importlib.util.find_spec(f"trnrt.models.{fam.module}") is not None, fam.module
+
+
 def _modules_after(code: str) -> set[str]:
     out = subprocess.run(
         [sys.executable, "-c", code + "\nimport sys, json\nprint(json.dumps(sorted(sys.modules)))"],

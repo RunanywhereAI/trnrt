@@ -15,6 +15,8 @@ requires. The files below include source from other projects, each under its own
 | `tests/test_spec_synth.py` | vLLM, https://github.com/vllm-project/vllm, Copyright contributors to the vLLM project. The two reference functions the test checks the schedule against (`SpeculativeConfig._acceptance_length_to_rates` in `vllm/config/speculative.py` and `unconditional_to_conditional_rates` in `vllm/v1/spec_decode/utils.py`), from pull request 40662. | Apache-2.0 | Copied as the test's reference (`vllm_rates`, `vllm_conditional`); the range check is left out. |
 | `trnrt/models/glm_moe_dsa.py`, `trnrt/models/mla_rope.py` | Hugging Face transformers v5.17.0, https://github.com/huggingface/transformers, Copyright 2026 the HuggingFace Team. `src/transformers/models/glm_moe_dsa/modeling_glm_moe_dsa.py` (`GlmMoeDsaTopkRouter`, `apply_rotary_pos_emb_interleave`, `GlmMoeDsaIndexer`). | Apache-2.0 | Adapted: the expert routing arithmetic (sigmoid scores, selection bias, group limit, normalisation and scaling), the interleaved rotary embedding and the indexer's scoring are written over this repository's flat layers and paged caches; the attention is computed by weight absorption on the latent instead of expanding per-head keys and values, and the selection is a counting-based top-k mask (`trnrt/models/topk.py`). |
 | `tests/fixtures/deepseek_v41/convert.py.txt` | `inference/convert.py` of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027, https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash. Copyright (c) 2023 DeepSeek. | MIT | none (byte-identical); the `.txt` suffix keeps the formatters from touching it. `tests/dsv41_synth.py` loads it as the reference converter for the checkpoint reader's tests. |
+| `tests/reference/deepseek_v41/` | DeepSeek-V4.1-Flash, https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027: `inference/model.py`, `inference/engram.py` and `LICENSE`. Copyright (c) 2023 DeepSeek. | MIT | `model.py` and `engram.py` are byte-identical (a test checks their hashes) and are the reference the DeepSeek-V4.1-Flash tests compare the decoder with. `kernel_cpu.py`, `harness.py`, `shims.py` and the package `__init__.py` files are this repository's: pure-torch CPU equivalents of the six GPU kernels the released `model.py` imports from `kernel.py`, written from what those kernels compute, and the code that imports the released files with them. |
+| `trnrt/models/dsv41_engram.py` | DeepSeek-V4.1-Flash, https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027: `inference/engram.py` and `inference/model.py`. Copyright (c) 2023 DeepSeek. | MIT | Adapted: the bucket-prime search, the hash multipliers, the hash, the compressed-token map and the gate arithmetic are the released code's, rewritten as a host-side hasher over numpy and a lookup over uint8 tables decoded through 256-entry tables; the table split over ranks follows the released `ParallelEngramEmbedding`. The signed square root of the gate is a select instead of copysign. The licence text is in the file's docstring. |
 
 ## Data included in this repository
 
@@ -31,6 +33,8 @@ requires. The files below include source from other projects, each under its own
 | `tests/fixtures/Qwen3.8-27B-tensor-names.json` | the tensor names (the keys of `weight_map`) in `model.safetensors.index.json` of Qwen/Qwen3.8-27B at revision 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0, https://huggingface.co/Qwen/Qwen3.8-27B | Apache-2.0 | only the names, sorted, one per line |
 | `tests/fixtures/deepseek_v41/release_config.json` | `config.json` of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027, https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash | MIT | none (byte-identical) |
 | `tests/fixtures/deepseek_v41/release_headers.json.gz` | The safetensors headers of the 48 weight files of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027: each tensor's name, dtype, shape and shard number (no tensor data) | MIT | derived: the header of each file read with an HTTP range request, entries reduced to `[dtype, shape, shard]`, gzipped |
+| `tests/fixtures/DeepSeek-V4.1-Flash-config.json` | `config.json` of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027, https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash | MIT | none (byte-identical) |
+| `tests/fixtures/DeepSeek-V4.1-Flash-inference-config.json` | `inference/config.json` of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027, https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash | MIT | none (byte-identical) |
 
 ## Designs followed, no source copied
 
@@ -43,6 +47,7 @@ for credit, not because their licenses require it.
 | KDA chunked prefill (the per-chunk quantities of the delta-rule recurrence) | flash-linear-attention, `fla/ops/kda/chunk_fwd.py` (`chunk_kda_fwd`), https://github.com/fla-org/flash-linear-attention | MIT |
 | Qwen3.5 Gated DeltaNet (`trnrt/models/gdn.py`): the scalar-decay chunked and recurrent delta rule, the conv and the gated norm | Hugging Face transformers 5.17.0, `models/qwen3_5/modeling_qwen3_5.py` (`Qwen3_5GatedDeltaNet`, `torch_chunk_gated_delta_rule`, `torch_recurrent_gated_delta_rule`, `Qwen3_5RMSNormGated`), https://github.com/huggingface/transformers; flash-linear-attention, `fla/ops/gated_delta_rule`, https://github.com/fla-org/flash-linear-attention | Apache-2.0; MIT |
 | Qwen3.5 gated attention, zero-centred norms, rotary and decoder (`trnrt/models/gqa.py`, `trnrt/models/qwen3_5.py`) | Hugging Face transformers 5.17.0, `models/qwen3_5/modeling_qwen3_5.py` (`Qwen3_5Attention`, `Qwen3_5RMSNorm`, `Qwen3_5TextRotaryEmbedding`, `Qwen3_5MLP`, `Qwen3_5DecoderLayer`) and `configuration_qwen3_5.py`, https://github.com/huggingface/transformers | Apache-2.0 |
+| DeepSeek-V4.1-Flash decoder (`trnrt/models/deepseek_v41.py`, `dsv41_attn.py`, `dsv41_model.py`): the window and compressed-key attention with its indexer, the hyper-connection mixing and the router | DeepSeek's released `inference/model.py` (`Attention`, `Compressor`, `Indexer`, `Block`, `Gate`, `MoE`) at the revision above, https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash | MIT |
 
 ## Models and services this code works with
 
@@ -100,7 +105,9 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-### DeepSeek-V4.1-Flash files (`tests/fixtures/deepseek_v41/`, `tests/fixtures/LICENSE-DeepSeek-V4.1-Flash`)
+```
+
+### DeepSeek-V4.1-Flash files (`tests/fixtures/deepseek_v41/`, `tests/fixtures/LICENSE-DeepSeek-V4.1-Flash`, `tests/reference/deepseek_v41/`, `tests/fixtures/DeepSeek-V4.1-Flash-config.json`)
 
 From `LICENSE` of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027:
 
