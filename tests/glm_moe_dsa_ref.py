@@ -56,6 +56,7 @@ def tiny_config(**over) -> GlmMoeDsaConfig:
 def reference_model(seed: int = 0, **over) -> GlmMoeDsaForCausalLM:
     """A random fp32 transformers model (eval), its weights redrawn so that attention, the indexer's scores, the
     router and the experts are all far from uniform."""
+    std = over.pop("std", 0.12)  # the projections' standard deviation (smaller for a wider hidden size)
     torch.manual_seed(seed)
     m = GlmMoeDsaForCausalLM(tiny_config(**over)).eval()
     g = torch.Generator().manual_seed(seed + 1)
@@ -70,7 +71,7 @@ def reference_model(seed: int = 0, **over) -> GlmMoeDsaForCausalLM:
             elif n.endswith("gate.weight"):
                 p.copy_(1.0 * torch.randn(p.shape, generator=g))
             else:
-                p.copy_(0.12 * torch.randn(p.shape, generator=g))
+                p.copy_(std * torch.randn(p.shape, generator=g))
         for mod in m.modules():
             if hasattr(mod, "e_score_correction_bias"):
                 mod.e_score_correction_bias.copy_(0.3 * torch.randn(mod.e_score_correction_bias.shape, generator=g))

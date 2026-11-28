@@ -15,12 +15,24 @@ configuration_glm_moe_dsa.py; the checkpoint is zai-org/GLM-5.3 at revision ba32
 Parallelism (models/plain.py): attention heads split over the tp ranks, every expert's and the dense MLP's
 intermediate dimension split over the ranks, one all-reduce after the attention output and one after the MLP (routed
 and shared experts summed first). The MoE here is the torch expert path: the experts a call routes to are looped over
-on the host, so it is a CPU path; a device kernel for it is a separate piece of work.
+on the host, so it is a CPU path.
+
+Expert parallelism (opt-in, TRNRT_GLM_MOE_EP=1, off by default and then nothing below changes): each rank holds
+E / tp WHOLE routed experts, FP8 with their 128 x 128 block scales, instead of 1 / tp of every expert, and computes
+only the (token, expert) pairs routed to its own experts through kernels/moe_ep.py (route_ep: the emulation of its
+arithmetic on the CPU, the NKI kernel on a NeuronCore); the router stays replicated, the block's all-reduce adds the
+ranks' shares, and the shared expert stays tensor-parallel. It needs the FP8 weights kept (keep_fp8) and shapes
+moe_ep.supports() takes (moe_intermediate_size a multiple of 128, hidden_size of 512, 128-blocks), and it refuses
+anything else at build time. The path has never run on a device: tools/check_moe_ep.py compares the kernel with its
+emulation on a NeuronCore, and until that passes the CPU tests (tests/test_glm_moe_dsa_ep.py) are all the evidence
+there is. The emulation rounds to bf16 where the kernel does, so its logits differ from the tensor-parallel layout's
+by bf16 rounding, not exactly.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import os
 from dataclasses import dataclass
 
 import torch
@@ -34,6 +46,10 @@ from .plain import part
 from .quant import FP8, fit_e4m3_max, quantize_fp8_rows
 
 ARCHITECTURES = ("GlmMoeDsaForCausalLM",)
+
+# Expert-parallel MoE layout (module docstring). Read when a model is built: a layer keeps its own `ep` flag, so the
+# graphs of a built model do not depend on this value afterwards.
+MOE_EP = os.environ.get("TRNRT_GLM_MOE_EP") == "1"
 
 
 @dataclass(frozen=True)
@@ -138,7 +154,9 @@ class GlmLayer(nn.Module):
         # a full layer writes its selection to the scratch when a shared layer follows it
         self.publish = d.full and i + 1 < cfg.num_layers and not cfg.attn_layers[i + 1].mla.indexer.full
         H = cfg.hidden_size
-        if spec.num_heads % tp or cfg.intermediate_size % tp or (self.moe and cfg.moe_intermediate_size % tp):
+        self.ep = self.moe and MOE_EP  # whole experts per rank (module docstring)
+        sliced = cfg.moe_intermediate_size * (cfg.n_shared_experts if self.ep else 1)  # what tp splits in a MoE layer
+        if spec.num_heads % tp or cfg.intermediate_size % tp or (self.moe and sliced % tp):
             raise ValueError(f"tp={tp} does not divide the heads, the dense intermediate size and the experts' "
                              "intermediate size")
 
@@ -157,6 +175,8 @@ class GlmLayer(nn.Module):
                 setattr(self, name, p(*lead, n, k))
                 setattr(self, name + "_scale", None)
 
+        if self.ep:
+            _check_ep(cfg, tp, keep_fp8)
         self.in_norm, self.post_norm = p(H), p(H)
         mla_rope.init_layer(self, cfg, spec, i, spec.num_heads // tp, p, lin)
         m = f"model.layers.{i}.mlp."
@@ -164,8 +184,19 @@ class GlmLayer(nn.Module):
             E, I = cfg.num_experts, cfg.moe_intermediate_size // tp
             self.router = p(E, H)
             self.router_bias = p(E, dtype=torch.float32)
-            lin("w_gu", 2 * I, H, m + "experts.gate_proj", experts=E)
-            lin("w_down", H, I, m + "experts.down_proj", experts=E)
+            if self.ep:
+                # moe_ep.pack's layout of this rank's El whole experts (M = I / 128 chunks, CT = H / 128 tiles) with
+                # one scale per 128 x 128 tile, and the map from an expert to its index among this rank's
+                El, M, CT = E // tp, cfg.moe_intermediate_size // 128, H // 128
+                u8, f32 = torch.uint8, torch.float32
+                self.ep_gu = p(El, 128, M, 2, CT, 128, dtype=u8)
+                self.ep_dn = p(El, 128, M, H, dtype=u8)
+                self.ep_dsg, self.ep_dsd = p(El, 2, M, 128, CT, dtype=f32), p(El, 128, CT, M, dtype=f32)
+                self.ep_tsg, self.ep_tsd = p(El, M, 2, CT, dtype=f32), p(El, M, CT, dtype=f32)
+                self.ep_lmap = p(1, E + 1, dtype=torch.int32)
+            else:
+                lin("w_gu", 2 * I, H, m + "experts.gate_proj", experts=E)
+                lin("w_down", H, I, m + "experts.down_proj", experts=E)
             Is = cfg.moe_intermediate_size * cfg.n_shared_experts // tp
             lin("shared_gu", 2 * Is, H, m + "shared_experts.gate_proj")
             lin("shared_down", H, Is, m + "shared_experts.down_proj")
@@ -176,6 +207,31 @@ class GlmLayer(nn.Module):
     def kv_shape(self):
         k, v = mla_rope.cache_widths(self.spec.mla)
         return (1, k), (1, v)
+
+
+def _check_ep(cfg: GlmMoeDsaConfig, tp: int, keep_fp8: bool) -> None:
+    """Refuse an expert-parallel build the kernel cannot run, saying why."""
+    from ..kernels import moe_ep
+
+    E, I, H = cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size
+    why = None
+    if not keep_fp8:
+        why = "it needs the checkpoint's FP8 weights kept on the device (keep_fp8)"
+    elif cfg.quant_expert_block != 128:
+        why = f"it needs a checkpoint with 128 x 128 FP8 block scales (this one has {cfg.quant_expert_block})"
+    elif E % tp:
+        why = f"tp={tp} does not divide the {E} routed experts"
+    else:
+        fp8, f32, El = FP8, torch.float32, E // tp
+        def empty(*shape, dtype):
+            return torch.empty(*shape, dtype=dtype, device="meta")
+
+        if not moe_ep.supports(empty(El, 2 * I, H, dtype=fp8), empty(El, 2 * I, H // 128, dtype=f32),
+                               empty(El, I, H, dtype=fp8), empty(El, I // 128, H, dtype=f32), True):
+            why = (f"moe_intermediate_size {I} and hidden_size {H} are not shapes the kernel takes "
+                   "(a multiple of 128 and of 512, and at most 32 or a multiple of 32 intermediate chunks)")
+    if why:
+        raise ValueError(f"TRNRT_GLM_MOE_EP (expert-parallel experts) is not available here: {why}")
 
 
 def route(cfg: GlmMoeDsaConfig, layer, x: torch.Tensor):
@@ -225,6 +281,14 @@ class GlmMoeDsaForCausalLM(plain.PlainDecoder):
             return self._all_reduce(self._swiglu(x, self._w(layer, "gate_up"), self._w(layer, "down")))
         cfg = self.cfg
         ids, w = route(cfg, layer, x)
+        if layer.ep:
+            from ..kernels import moe_ep
+
+            blob = {"gu": layer.ep_gu, "dn": layer.ep_dn, "dsg": layer.ep_dsg, "dsd": layer.ep_dsd,
+                    "tsg": layer.ep_tsg, "tsd": layer.ep_tsd}
+            routed = moe_ep.route_ep(x, w, ids, blob, layer.ep_lmap, act=0)  # this rank's experts' pairs only
+            shared = self._swiglu(x, self._w(layer, "shared_gu"), self._w(layer, "shared_down"))
+            return self._all_reduce(routed + shared)
         out = torch.zeros_like(x)
         # Each expert some token routes to runs on the tokens that chose it, over this rank's slice of its
         # intermediate dimension; the loop is over experts, so the shapes depend on the routing (a CPU path).
@@ -308,6 +372,37 @@ def _load_experts(layer, ck, pre: str, cfg: GlmMoeDsaConfig, rank: int, tp: int,
         put(_Slot(layer.w_down, e), _slot(layer.w_down_scale, e), d, ds)
 
 
+def _load_experts_ep(layer, ck, pre: str, cfg: GlmMoeDsaConfig, rank: int, tp: int, dtype, fp8_max: float) -> None:
+    """This rank's whole experts (moe_ep.rank_experts) in the kernel's layout. Each expert's FP8 weights and block
+    scales are read whole, fitted to the device's e4m3 range per 128-row group so that the scales stay constant over
+    every 128 x 128 tile, and down_proj is stored input dimension first, as moe_ep.pack takes them."""
+    from ..kernels import moe_ep
+
+    E = cfg.num_experts
+    layer.router.data.copy_(ck.get(pre + "mlp.gate.weight").to(dtype))
+    layer.router_bias.data.copy_(ck.get(pre + "mlp.gate.e_score_correction_bias").float())
+    m = pre + "mlp.experts."
+    gu, gus, dn, dns = [], [], [], []
+    for e in moe_ep.rank_experts(E, tp, rank):
+        parts = [ck.linear(f"{m}{e}.{n}_proj", block=128) for n in ("gate", "up", "down")]
+        if any(s is None for _, s in parts):
+            raise ValueError(f"{m}{e}: expert-parallel experts need the FP8 checkpoint (weight_scale_inv) of every "
+                             "expert, in the per-expert tensor names")
+        (g, gs), (u, us), (d, ds) = parts
+        w, s = fit_e4m3_max(torch.cat([g, u]), torch.cat([gs, us]), fp8_max, row_group=128)
+        gu.append(w), gus.append(s)
+        d, ds = fit_e4m3_max(d, ds, fp8_max, row_group=128)  # [H, I] with scales [H, I / 128], then input dim first
+        dn.append(d.t().contiguous()), dns.append(ds.t().contiguous())
+    try:
+        blob = moe_ep.pack(torch.stack(gu), torch.stack(gus), torch.stack(dn), torch.stack(dns), tiles=True)
+    except ValueError as err:
+        raise ValueError(f"{m}: the experts' FP8 scales are not constant over 128 x 128 tiles: {err}") from None
+    for name, t in (("gu", "ep_gu"), ("dn", "ep_dn"), ("dsg", "ep_dsg"), ("dsd", "ep_dsd"), ("tsg", "ep_tsg"),
+                    ("tsd", "ep_tsd")):
+        getattr(layer, t).data.copy_(blob[name])
+    layer.ep_lmap.data.copy_(moe_ep.rank_map(E, tp, rank))
+
+
 class _Slot:
     """Expert e's slice of a stacked [E, ...] parameter, assignable like a parameter."""
 
@@ -336,8 +431,12 @@ def load_layer(model, layer, ck, i: int, pre: str, fp8_max: float = 240.0) -> No
     mla_rope.load_layer(layer, ck, pre, cfg, r, dtype, assign_, loader._concat, put)
     blk = cfg.quant_block
     if layer.moe:
-        _load_experts(layer, ck, pre, cfg, r, n, dtype,
-                      lambda p_, s_, w_, sc_: assign(p_, s_, w_, sc_, dtype, cfg.quant_expert_block or 128, fp8_max))
+        if layer.ep:
+            _load_experts_ep(layer, ck, pre, cfg, r, n, dtype, fp8_max)
+        else:
+            ebk = cfg.quant_expert_block or 128
+            _load_experts(layer, ck, pre, cfg, r, n, dtype,
+                          lambda p_, s_, w_, sc_: assign(p_, s_, w_, sc_, dtype, ebk, fp8_max))
         sh = part(cfg.moe_intermediate_size * cfg.n_shared_experts, r, n)
         base = pre + "mlp.shared_experts."
         assign_(layer.shared_gu, layer.shared_gu_scale,

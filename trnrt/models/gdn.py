@@ -22,10 +22,20 @@ function of (model, layer, x, positions, slot_mapping, state_slot) with the batc
 A row whose first position is 0 starts from zero state whatever its state row holds. The conv window is kept in the
 model dtype, the recurrent state in fp32. Tensor parallelism splits the heads: rank r of tp holds key heads
 [r nk / tp, (r + 1) nk / tp) with their value heads, and the output projection's result is a partial sum for the caller
-to all-reduce. The torch path only: no kernel route.
+to all-reduce.
+
+Kernel route (opt-in, not run on a device): with TRNRT_QWEN_GDN_KERNEL=1 in the environment when this module is first
+imported, the chunk and sequence forms of a layer whose head dims are both 128, on a non-CPU device, run the chunked
+delta rule through the NKI kernel (kernels/delta_rule.py `chunk`, which selects its Gated DeltaNet kind from the 2-D
+decay) instead of `chunk_scan`, with the same operands and padding masks; the in-chunk checkpoint is still the second,
+masked scan. Decode, the CPU and every other shape keep the torch path, and with the variable unset nothing changes.
+The kernel's arithmetic is checked on the host against `chunk_scan` (delta_rule.emulate); the route itself has not
+been run on a device.
 """
 
 from __future__ import annotations
+
+import os
 
 import numpy as np
 import torch
@@ -37,6 +47,8 @@ from .config import LinearSpec
 CHUNK = 64  # tokens per sub-chunk of the chunked delta rule (transformers' chunk_size)
 NEG = -1e30  # log-decay of a masked (upper-triangular) pair: exp underflows to exactly 0
 INVERSE_BASE = 8  # diagonal blocks of _unit_lower_inverse inverted by repeated squaring
+KERNEL_UNIT_GROUP = 6  # the delta-rule kernel's unit group (delta_rule.chunk's `ug`)
+GDN_KERNEL = os.environ.get("TRNRT_QWEN_GDN_KERNEL") == "1"  # read once: the opt-in NKI route of the chunk forms
 
 
 def _part(n_total: int, rank: int, size: int) -> slice:
@@ -151,6 +163,20 @@ def recurrent_step(q, k, v, g, beta, S):
     delta = (v - (k.unsqueeze(-2) @ S).squeeze(-2)) * beta.unsqueeze(-1)
     S = S + k.unsqueeze(-1) * delta.unsqueeze(-2)
     return (q.unsqueeze(-2) @ S).squeeze(-2), S
+
+
+def kernel_takes(spec: LinearSpec, x: torch.Tensor) -> bool:
+    """Whether the chunk and sequence forms of this layer run the NKI delta-rule kernel: the opt-in is set, x is on a
+    device (not the CPU) and both head dims are 128."""
+    return GDN_KERNEL and x.device.type != "cpu" and spec.head_k_dim == 128 and spec.head_v_dim == 128
+
+
+def _nki_chunk(q, k, v, g, beta, S):
+    """chunk_scan's contract through kernels/delta_rule.py: q, k [T, H, 128] (q scaled), v [T, H, 128], g, beta [T, H],
+    S [H, 128, 128]; fp32. The kernel pads T to whole 128-row tiles with beta = g = 0 and returns the first T rows."""
+    from ..kernels import delta_rule
+
+    return delta_rule.chunk(q, k, v, g, beta, S, keep_pad=False, ug=KERNEL_UNIT_GROUP)
 
 
 def _write_rows(pool: torch.Tensor, rows: torch.Tensor, values: torch.Tensor) -> None:
@@ -296,6 +322,7 @@ def mix(model, layer, x: torch.Tensor, positions: torch.Tensor, slot_mapping: to
     q, k = _l2norm(q).float(), _l2norm(k).float()
     q = q * dk**-0.5
     v = v.float()
+    scan = _nki_chunk if kernel_takes(sp, x) else chunk_scan
     if nv != nk:  # each key head serves nv / nk consecutive value heads (repeat_interleave)
         q = q.unsqueeze(2).expand(T, nk, nv // nk, dk).reshape(T, nv, dk)
         k = k.unsqueeze(2).expand(T, nk, nv // nk, dk).reshape(T, nv, dk)
@@ -311,18 +338,18 @@ def mix(model, layer, x: torch.Tensor, positions: torch.Tensor, slot_mapping: to
         vf = valid.view(T, 1)
         beta = torch.where(vf, beta, torch.zeros_like(beta))  # padding leaves the state untouched
         g = torch.where(vf, g, torch.zeros_like(g))
-        o, S_end = chunk_scan(q, k, v, g, beta, S)
+        o, S_end = scan(q, k, v, g, beta, S)
         if mid_k is None:
             _write_rows(layer.rec_state, state_slot, S_end.unsqueeze(0))
         else:
             # The state after the first k rows: the same scan with the rows from k on masked as padding, so the
             # checkpoint costs a second scan over the chunk, not a split of it.
             mf = vf & (torch.arange(T, device=vf.device).view(T, 1) < mid_k)
-            _, S_mid = chunk_scan(q, k, v, torch.where(mf, g, torch.zeros_like(g)),
-                                  torch.where(mf, beta, torch.zeros_like(beta)), S)
+            _, S_mid = scan(q, k, v, torch.where(mf, g, torch.zeros_like(g)),
+                            torch.where(mf, beta, torch.zeros_like(beta)), S)
             _write_rows(layer.rec_state, torch.cat([state_slot, mid_row]), torch.stack([S_end, S_mid]))
     else:
-        o, _ = chunk_scan(q, k, v, g, beta, q.new_zeros(nv, dk, dv))
+        o, _ = scan(q, k, v, g, beta, q.new_zeros(nv, dk, dv))
 
     # Gated RMSNorm per head (Qwen3_5RMSNormGated: the weight times the normalised value in the model dtype), then the
     # output projection.
