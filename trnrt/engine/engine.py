@@ -389,17 +389,23 @@ class LLMEngine:
             eos_token_ids=self.mcfg.eos_token_ids,
             admission_decode_tokens=cfg.admission_decode_tokens,
             max_running=cfg.max_running,
+            recurrent=self.runner.state is not None,
             **sch.scheduler_fields(),
         )
         # The scheduler (engine/scheduler.py) runs the served prefix-cache rules for a recurrent model: a hit resumes from
         # the deepest state checkpoint at or below it, checkpoints are written inside prefill chunks and at every page
-        # boundary in decode, and a checkpoint a newer one dominates is freed when its path is released.
-        if self.runner.state is None:
-            raise ValueError("TrnRT serves models with linear-attention layers: this model has no recurrent state")
+        # boundary in decode, and a checkpoint a newer one dominates is freed when its path is released. A model with no
+        # recurrent state (every layer attends over its KV cache: models/families.py) resumes any cached page-aligned
+        # prefix and has no state pool.
+        if self.runner.state is None and cfg.host_cache_gb > 0:
+            raise ValueError(
+                "the host cache (host_cache_gb) serves models with recurrent state only: this model has none"
+            )
         self.scheduler = Scheduler(scfg, self.pool, self.radix, draft_fn=self._propose if cfg.spec_method else None)
-        self.scheduler.states = self.runner.state  # checkpoint rows of the state pool back the radix nodes
         self.scheduler.on_preempt = self.runner.release_slot
-        self.radix.free_ckpt = self.runner.state.free_ckpt
+        if self.runner.state is not None:
+            self.scheduler.states = self.runner.state  # checkpoint rows of the state pool back the radix nodes
+            self.radix.free_ckpt = self.runner.state.free_ckpt
         # Host memory under the radix cache (engine/host_cache.py), per rank: host_cache_ckpt_frac of it for state
         # checkpoints, the rest for KV pages. Evicted pages and checkpoints go there (a checkpoint on a running request's
         # path too, when no row is free), and a later hit copies them back.
