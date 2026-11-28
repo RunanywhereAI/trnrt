@@ -5,6 +5,26 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ## [Unreleased]
 
+### Added
+
+- Three experimental model families: Qwen3.8-27B (`Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM`), GLM-5.3
+  (`GlmMoeDsaForCausalLM`) and DeepSeek-V4.1-Flash (`DeepseekV41ForCausalLM`). Each matches an upstream reference on
+  CPU on reduced random configurations (transformers 5.17.0 for the first two, DeepSeek's released inference code for
+  the third) and none has run on Trainium2 yet ([docs/MODELS.md](docs/MODELS.md)). GLM-5.3-Flash is unchanged.
+- The model family is chosen from `config.json`'s architecture (`trnrt/models/families.py`); a family's module is
+  imported only when its architecture is named. The families share a single-stream decoder base
+  (`trnrt/models/plain.py`).
+- The engine serves a model with no recurrent state (every layer attends over its KV cache): a prefix hit resumes any
+  cached page-aligned prefix, with no state checkpoints. The host cache tier is refused for such a model for now.
+- Reasoning and tool-call parsers per family: `qwen3` reasoning and `qwen3_coder` tool calls for Qwen3.8-27B, GLM's
+  for GLM-5.3, `deepseek_v41` reasoning and DSML tool calls for DeepSeek-V4.1-Flash. `/model_info` names the served
+  family's parsers, `reasoning_effort` is checked against the family's chat template, and `--served-model-name`
+  defaults to the family's name (`glm` for GLM-5.3-Flash, as before).
+- Opt-in device paths, off by default and not yet run on a device: `TRNRT_QWEN_GDN_KERNEL=1` runs Qwen3.8-27B's Gated
+  DeltaNet prefill through the NKI delta-rule kernel, and `TRNRT_GLM_MOE_EP=1` gives GLM-5.3 an expert-parallel MoE
+  layout (whole experts per rank, `trnrt/kernels/moe_ep.py`) with `tools/check_moe_ep.py` to check its kernel on a
+  NeuronCore ([docs/CONFIGURATION.md](docs/CONFIGURATION.md#environment-variables)).
+
 ## [0.2.0] - 2026-11-24
 
 Serving APIs for agent clients, and three builds chosen by users per engine in place of release 0.1.0's presets. Rebuild

@@ -21,6 +21,9 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 - GLM-5.3-Flash always reasons: its chat template has no switch to turn thinking off, so
   `"chat_template_kwargs": {"enable_thinking": false}` is refused. `"reasoning_effort"` sets how hard it reasons:
   `"low"`, `"high"` or `"max"`, the default. Other values are refused, since the template would answer them at max.
+  The experimental families' templates take their own efforts, and refuse others with a 400 ([MODELS.md](MODELS.md)):
+  Qwen3.8-27B `"xhigh"` (its default), `"medium"` or `"low"`, and `enable_thinking`; DeepSeek-V4.1-Flash `"low"`,
+  `"medium"`, `"high"` (its default) or `"max"`, or an integer from 1 to 100.
 - `max_tokens` counts reasoning too. Without it, a chat request may generate up to the rest of the context
   (`--max-model-len` minus the prompt); a completion stops at 16 tokens, the OpenAI API's default.
   A `max_new_tokens` in the checkpoint's `generation_config.json` caps both defaults (`--generation-config none`
@@ -240,7 +243,7 @@ all of them:
 
 | Endpoint | Engine answer | Router |
 |---|---|---|
-| `GET /model_info`, `/get_model_info` | `model_path` (as passed to `--model`), `served_model_name`, `is_generation`, `preferred_sampling_params` (the checkpoint's defaults), `reasoning_parser` and `tool_call_parser` (the parsers in use: `glm45`, `glm47`), `model_type`, `architectures` | The first live engine |
+| `GET /model_info`, `/get_model_info` | `model_path` (as passed to `--model`), `served_model_name`, `is_generation`, `preferred_sampling_params` (the checkpoint's defaults), `reasoning_parser` and `tool_call_parser` (the served family's parsers: `glm45` and `glm47` for GLM-5.3-Flash and GLM-5.3, `qwen3` and `qwen3_coder` for Qwen3.8-27B, `deepseek_v41` for both with DeepSeek-V4.1-Flash; [MODELS.md](MODELS.md)), `model_type`, `architectures` | The first live engine |
 | `GET /server_info`, `/get_server_info` | The engine's configuration (every `EngineConfig` field), `tp_size`, `dp_size`, `context_length`, `preset`, `version`, `startup_seconds`, and `internal_states` (its `/get_load` entry) | The first answer, with `dp_size` the number of engines and `internal_states` one entry per engine |
 | `GET /get_load` | `[{dp_rank, num_reqs, num_running_reqs, num_waiting_reqs, num_tokens, num_pending_tokens, token_usage, ts_tic}]`: `num_tokens` is the KV tokens in use plus the waiting requests' tokens | Every engine's entry, `dp_rank` its index |
 | `GET /health_generate` | 200 once a step ends after a one-token probe is sent (the probe itself on an idle engine); 503 if none ends within 20 s, or once the engine failed. The probe is not counted in `/metrics` | Every engine: 200 `"ok"` or `"degraded"` while any generated, 503 `"down"` when none did, naming the engines down. An engine's 503 counts toward the router's `down_after`, as a stalled `/health` does, rather than marking it down at once |
