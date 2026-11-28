@@ -14,6 +14,7 @@ requires. The files below include source from other projects, each under its own
 | `tests/fixtures/LICENSE-DeepSeek-V4.1-Flash` | `LICENSE` of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027 | MIT | none (byte-identical) |
 | `tests/test_spec_synth.py` | vLLM, https://github.com/vllm-project/vllm, Copyright contributors to the vLLM project. The two reference functions the test checks the schedule against (`SpeculativeConfig._acceptance_length_to_rates` in `vllm/config/speculative.py` and `unconditional_to_conditional_rates` in `vllm/v1/spec_decode/utils.py`), from pull request 40662. | Apache-2.0 | Copied as the test's reference (`vllm_rates`, `vllm_conditional`); the range check is left out. |
 | `trnrt/models/glm_moe_dsa.py`, `trnrt/models/mla_rope.py` | Hugging Face transformers v5.17.0, https://github.com/huggingface/transformers, Copyright 2026 the HuggingFace Team. `src/transformers/models/glm_moe_dsa/modeling_glm_moe_dsa.py` (`GlmMoeDsaTopkRouter`, `apply_rotary_pos_emb_interleave`, `GlmMoeDsaIndexer`). | Apache-2.0 | Adapted: the expert routing arithmetic (sigmoid scores, selection bias, group limit, normalisation and scaling), the interleaved rotary embedding and the indexer's scoring are written over this repository's flat layers and paged caches; the attention is computed by weight absorption on the latent instead of expanding per-head keys and values, and the selection is a counting-based top-k mask (`trnrt/models/topk.py`). |
+| `tests/fixtures/deepseek_v41/convert.py.txt` | `inference/convert.py` of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027, https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash. Copyright (c) 2023 DeepSeek. | MIT | none (byte-identical); the `.txt` suffix keeps the formatters from touching it. `tests/dsv41_synth.py` loads it as the reference converter for the checkpoint reader's tests. |
 
 ## Data included in this repository
 
@@ -28,6 +29,8 @@ requires. The files below include source from other projects, each under its own
 | `tests/fixtures/GLM-5.3-config.json` | `config.json` of zai-org/GLM-5.3 at revision ba32f8c19c8738e2c57c71798c601d477a7bf844, https://huggingface.co/zai-org/GLM-5.3 | GLM-5.3 License, an MIT-style permission grant with added conditions (licence text: `tests/fixtures/LICENSE-GLM-5.3`) | none (byte-identical) |
 | `tests/fixtures/Qwen3.8-27B-config.json` | `config.json` of Qwen/Qwen3.8-27B at revision 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0, https://huggingface.co/Qwen/Qwen3.8-27B | Apache-2.0 | a final newline added |
 | `tests/fixtures/Qwen3.8-27B-tensor-names.json` | the tensor names (the keys of `weight_map`) in `model.safetensors.index.json` of Qwen/Qwen3.8-27B at revision 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0, https://huggingface.co/Qwen/Qwen3.8-27B | Apache-2.0 | only the names, sorted, one per line |
+| `tests/fixtures/deepseek_v41/release_config.json` | `config.json` of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027, https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash | MIT | none (byte-identical) |
+| `tests/fixtures/deepseek_v41/release_headers.json.gz` | The safetensors headers of the 48 weight files of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027: each tensor's name, dtype, shape and shard number (no tensor data) | MIT | derived: the header of each file read with an HTTP range request, entries reduced to `[dtype, shape, shard]`, gzipped |
 
 ## Designs followed, no source copied
 
@@ -97,4 +100,30 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+### DeepSeek-V4.1-Flash files (`tests/fixtures/deepseek_v41/`, `tests/fixtures/LICENSE-DeepSeek-V4.1-Flash`)
+
+From `LICENSE` of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027:
+
+```
+MIT License
+
+Copyright (c) 2023 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
