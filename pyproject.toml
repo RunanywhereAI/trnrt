@@ -65,7 +65,8 @@ xfail_strict = true
 [tool.ruff]
 target-version = "py313"
 line-length = 120
-extend-exclude = ["build", "dist"]
+# tests/reference holds DeepSeek's released encoder, kept byte for byte
+extend-exclude = ["build", "dist", "tests/reference/deepseek_v41_encoding.py"]
 
 [tool.ruff.format]
 # Traced code is never reformatted: a moved line can change a kernel's compiled binary, and with it every compile-cache
