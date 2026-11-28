@@ -26,6 +26,8 @@ requires. The files below include source from other projects, each under its own
 | `tests/fixtures/DeepSeek-V4.1-Flash-chat_template.jinja` | `chat_template.jinja` of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027, https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash (licence text: `tests/fixtures/LICENSE-DeepSeek-V4.1-Flash`) | MIT | none (byte-identical) |
 | `tests/fixtures/deepseek_v41_encoding/` (`test_input_1.json` to `test_input_5.json`, `test_output_1.txt` to `test_output_5.txt`) | `encoding/tests/` of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027, the encoder's golden vectors (licence text: `tests/fixtures/LICENSE-DeepSeek-V4.1-Flash`) | MIT | none (byte-identical) |
 | `tests/fixtures/GLM-5.3-config.json` | `config.json` of zai-org/GLM-5.3 at revision ba32f8c19c8738e2c57c71798c601d477a7bf844, https://huggingface.co/zai-org/GLM-5.3 | GLM-5.3 License, an MIT-style permission grant with added conditions (licence text: `tests/fixtures/LICENSE-GLM-5.3`) | none (byte-identical) |
+| `tests/fixtures/Qwen3.8-27B-config.json` | `config.json` of Qwen/Qwen3.8-27B at revision 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0, https://huggingface.co/Qwen/Qwen3.8-27B | Apache-2.0 | a final newline added |
+| `tests/fixtures/Qwen3.8-27B-tensor-names.json` | the tensor names (the keys of `weight_map`) in `model.safetensors.index.json` of Qwen/Qwen3.8-27B at revision 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0, https://huggingface.co/Qwen/Qwen3.8-27B | Apache-2.0 | only the names, sorted, one per line |
 
 ## Designs followed, no source copied
 
@@ -36,11 +38,14 @@ for credit, not because their licenses require it.
 |---|---|---|
 | DeepSeek-V4.1 DSML tool calls (`<｜DSML｜ calls>`; each parameter's `string` flag types its value) | `encoding/encoding.py` (`parse_message_from_completion_text`, `parse_tool_calls`, `decode_dsml_to_arguments`) of deepseek-ai/DeepSeek-V4.1-Flash at revision 2cba9e42aa026125f3ed06c6d98c1db82f7ca027 | MIT |
 | KDA chunked prefill (the per-chunk quantities of the delta-rule recurrence) | flash-linear-attention, `fla/ops/kda/chunk_fwd.py` (`chunk_kda_fwd`), https://github.com/fla-org/flash-linear-attention | MIT |
+| Qwen3.5 Gated DeltaNet (`trnrt/models/gdn.py`): the scalar-decay chunked and recurrent delta rule, the conv and the gated norm | Hugging Face transformers 5.17.0, `models/qwen3_5/modeling_qwen3_5.py` (`Qwen3_5GatedDeltaNet`, `torch_chunk_gated_delta_rule`, `torch_recurrent_gated_delta_rule`, `Qwen3_5RMSNormGated`), https://github.com/huggingface/transformers; flash-linear-attention, `fla/ops/gated_delta_rule`, https://github.com/fla-org/flash-linear-attention | Apache-2.0; MIT |
+| Qwen3.5 gated attention, zero-centred norms, rotary and decoder (`trnrt/models/gqa.py`, `trnrt/models/qwen3_5.py`) | Hugging Face transformers 5.17.0, `models/qwen3_5/modeling_qwen3_5.py` (`Qwen3_5Attention`, `Qwen3_5RMSNorm`, `Qwen3_5TextRotaryEmbedding`, `Qwen3_5MLP`, `Qwen3_5DecoderLayer`) and `configuration_qwen3_5.py`, https://github.com/huggingface/transformers | Apache-2.0 |
 
 ## Models and services this code works with
 
 GLM-5.3-Flash (`zai-org/GLM-5.3-Flash` on Hugging Face) is released under the MIT license; its weights are downloaded at run
-time and are not part of this repository. The AWS Neuron SDK (neuronx-cc, NKI, the Neuron runtime) is installed separately
+time and are not part of this repository. Qwen3.8-27B (`Qwen/Qwen3.8-27B` on Hugging Face) is released under the Apache License 2.0; its weights are downloaded at
+run time and are not part of this repository. The AWS Neuron SDK (neuronx-cc, NKI, the Neuron runtime) is installed separately
 under AWS's terms.
 
 ## License texts
@@ -71,4 +76,25 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### Qwen3.8-27B files (`tests/fixtures/Qwen3.8-27B-config.json`, `tests/fixtures/Qwen3.8-27B-tensor-names.json`)
+
+From `LICENSE` of Qwen/Qwen3.8-27B at revision 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0: the Apache License, Version 2.0,
+whose text is that of this repository's `LICENSE`, with the appendix notice filled in as
+
+```
+Copyright 2026 Alibaba Cloud
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
 ```
