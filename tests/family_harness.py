@@ -70,7 +70,12 @@ class Harness:
         pos[:n] = torch.arange(start, start + n)
         P = -(-(start + n) // self.ps)
         table = torch.tensor(self.pages(seq)[:P])
-        slot = torch.arange(C, dtype=torch.int64) % max(self.ps - 1, 1) + 1  # padding: the null page's slots 1 ..
+        # padding: the null page's slots 1 .. page_size - 1 in turn (ModelRunner.pad_slots), slot 0 at a page of one slot
+        slot = (
+            (torch.arange(C, dtype=torch.int64) % (self.ps - 1) + 1)
+            if self.ps > 1
+            else torch.zeros(C, dtype=torch.int64)
+        )
         slot[:n] = self._slots(seq, pos[:n])
         state = None
         if self.has_state:

@@ -96,6 +96,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     E, El = args.total_experts, args.experts
+    if El <= 0 or E <= 0 or E % El or not 0 <= args.rank < E // El or not 0 < args.topk <= E:
+        ap.error(
+            "--total-experts must be a positive multiple of --experts, --rank in 0 .. total / experts - 1, "
+            "and --topk in 1 .. --total-experts"
+        )
     tp = E // El
     first = args.rank * El
     ws = build_experts(El, args.hidden, args.inter, args.seed, args.per_row)
@@ -108,15 +113,19 @@ def main(argv: list[str] | None = None) -> int:
 
     from trnrt import platform
 
-    platform.configure_runtime_env()  # before the runtime: NEURON_LOGICAL_NC_CONFIG
-    import libtorch_neuronx_lite  # noqa: F401  registers the "neuron" device
+    try:  # a runtime or transfer failure is a failed check, reported as one
+        platform.configure_runtime_env()  # before the runtime: NEURON_LOGICAL_NC_CONFIG
+        import libtorch_neuronx_lite  # noqa: F401  registers the "neuron" device
 
-    from trnrt.engine.model_runner import canonical_neuron_backend, neuronx_cc_args
+        from trnrt.engine.model_runner import canonical_neuron_backend, neuronx_cc_args
 
-    dev = torch.device("neuron:0")
-    names = list(blob)
-    dblob = [blob[n].to(dev) for n in names]
-    dlmap = lmap.to(dev)
+        dev = torch.device("neuron:0")
+        names = list(blob)
+        dblob = [blob[n].to(dev) for n in names]
+        dlmap = lmap.to(dev)
+    except Exception as e:  # noqa: BLE001  any failure to reach the device fails the check, with its reason
+        print(f"FAIL: device setup: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
 
     def kernel(x, topv, topi, lm, *tensors):
         return moe_ep.moe_ep(x, topv, topi, dict(zip(names, tensors, strict=True)), lm, args.act, args.limit)

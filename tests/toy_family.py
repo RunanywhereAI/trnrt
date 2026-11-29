@@ -81,7 +81,9 @@ class ToyLayer(nn.Module):
         sp = cfg.attn_layers[0]
         self.spec, self.moe = sp, False
         H, d = cfg.hidden_size, sp.head_dim
-        self.nh, self.nkv, self.hd = sp.num_heads // tp, max(1, sp.num_kv_heads // tp), d
+        if sp.num_heads % tp or sp.num_kv_heads % tp or cfg.intermediate_size % tp:
+            raise ValueError(f"the toy family splits its heads and MLP over tp ranks: tp={tp} does not divide them")
+        self.nh, self.nkv, self.hd = sp.num_heads // tp, sp.num_kv_heads // tp, d
 
         def p(*shape):
             return nn.Parameter(torch.empty(*shape, dtype=dtype), requires_grad=False)

@@ -15,7 +15,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
   imported only when its architecture is named. The families share a single-stream decoder base
   (`trnrt/models/plain.py`).
 - The engine serves a model with no recurrent state (every layer attends over its KV cache): a prefix hit resumes any
-  cached page-aligned prefix, with no state checkpoints. The host cache tier is refused for such a model for now.
+  cached page-aligned prefix, with no state checkpoints. Such a model runs without the host cache tier, which restores
+  prefixes from state checkpoints; the engine logs that the tier is off.
 - Reasoning and tool-call parsers per family: `qwen3` reasoning and `qwen3_coder` tool calls for Qwen3.8-27B, GLM's
   for GLM-5.3, `deepseek_v41` reasoning and DSML tool calls for DeepSeek-V4.1-Flash. `/model_info` names the served
   family's parsers, `reasoning_effort` is checked against the family's chat template, and `--served-model-name`

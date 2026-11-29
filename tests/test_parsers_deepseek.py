@@ -232,3 +232,13 @@ def test_thinking_that_runs_into_the_calls_is_reasoning_to_the_end():
     out = "plan " + block(invoke("read", [("filePath", "true", "a.py")]))
     msg = parse_full(out, thinking_open=True, **KW)
     assert msg["reasoning_content"] == out and "tool_calls" not in msg
+
+
+def test_a_block_with_no_call_comes_back_verbatim_with_its_blank_line():
+    """A calls block holding no valid invoke is content, returned exactly as written: the blank line that leads it is
+    cut only when the block turns out to hold a call."""
+    out = f"Here.\n\n{CALLS_OPEN}\nnot an invoke\n{CALLS_CLOSE}"
+    assert parse_full(out, **KW)["content"] == out
+    for cuts in chunkings(out):
+        _, content, calls = collect(stream(out, cuts, **KW))
+        assert content == out and calls == []

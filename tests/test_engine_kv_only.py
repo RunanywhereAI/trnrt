@@ -5,7 +5,8 @@ model: the single-stream decoder (models/plain.py) through the real dispatch, lo
 - greedy generation through LLMEngine equals greedy on the reference, for several requests of different lengths at
   once (chunked prefill, batched decode, overlap scheduling);
 - a prompt sharing a cached prefix resumes from it (no state checkpoint needed) and generates the same tokens as cold;
-- the host cache tier, which holds state checkpoints, is refused for such a model with a reason.
+- the host cache tier, which restores prefixes from state checkpoints, is off for such a model (with a warning), so
+  the presets, which all set host_cache_gb, still start it.
 """
 
 from __future__ import annotations
@@ -115,7 +116,16 @@ def test_prefix_hit_resumes_without_a_checkpoint(ckpt):
     assert hit.output_ids == _greedy_ref(w, c, longer, 5)
 
 
-def test_host_cache_is_refused_without_recurrent_state(ckpt):
-    path, _, _ = ckpt
-    with pytest.raises(ValueError, match="host cache"):
-        _engine(path, host_cache_gb=0.01)
+def test_host_cache_tier_is_off_without_recurrent_state(ckpt, caplog):
+    """Every preset sets host_cache_gb; the tier restores prefixes from state checkpoints, so a model without recurrent
+    state starts without it (with a warning) and still generates, its device prefix cache serving hits."""
+    from trnrt.engine.request import SamplingParams
+
+    path, w, c = ckpt
+    with caplog.at_level("WARNING", logger="trnrt.engine.engine"):
+        eng = _engine(path, host_cache_gb=0.01)
+    assert eng.host_tier is None
+    assert any("host cache tier off" in r.getMessage() for r in caplog.records)
+    prompt = list(range(3, 12))
+    (r,) = eng.generate([prompt], SamplingParams(temperature=0.0, max_new_tokens=3, ignore_eos=True))
+    assert r.output_ids == _greedy_ref(w, c, prompt, 3)

@@ -61,5 +61,5 @@ def test_the_gate_is_off_by_default_and_off_on_the_cpu(monkeypatch):
         assert gdn.kernel_takes(SPEC, torch.zeros(4, 8, device="meta")) is True  # set, off the CPU, 128-dim heads
         assert gdn.kernel_takes(LinearSpec("gdn", 1, 3, 64, 128, 4), torch.zeros(4, 8, device="meta")) is False
     finally:
-        monkeypatch.delenv("TRNRT_QWEN_GDN_KERNEL", raising=False)
+        monkeypatch.undo()  # the environment as the suite had it, then the module as that environment makes it
         importlib.reload(gdn)

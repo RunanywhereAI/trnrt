@@ -397,9 +397,14 @@ class LLMEngine:
         # boundary in decode, and a checkpoint a newer one dominates is freed when its path is released. A model with no
         # recurrent state (every layer attends over its KV cache: models/families.py) resumes any cached page-aligned
         # prefix and has no state pool.
-        if self.runner.state is None and cfg.host_cache_gb > 0:
-            raise ValueError(
-                "the host cache (host_cache_gb) serves models with recurrent state only: this model has none"
+        # The host cache tier restores a prefix from a state checkpoint, so it serves recurrent models only: every preset
+        # sets host_cache_gb, and a model without recurrent state runs without the tier rather than refusing to start.
+        host_tier_on = cfg.host_cache_gb > 0 and self.runner.state is not None
+        if cfg.host_cache_gb > 0 and not host_tier_on:
+            logger.warning(
+                "host cache tier off (host_cache_gb %s): it restores prefixes from recurrent-state checkpoints, and this "
+                "model has no recurrent state; the device prefix cache still serves it",
+                cfg.host_cache_gb,
             )
         self.scheduler = Scheduler(scfg, self.pool, self.radix, draft_fn=self._propose if cfg.spec_method else None)
         self.scheduler.on_preempt = self.runner.release_slot
@@ -410,7 +415,7 @@ class LLMEngine:
         # checkpoints, the rest for KV pages. Evicted pages and checkpoints go there (a checkpoint on a running request's
         # path too, when no row is free), and a later hit copies them back.
         self.host_tier: HostTier | None = None
-        if cfg.host_cache_gb > 0:
+        if host_tier_on:
             from .host_cache import HostTier
 
             page_bytes = self.runner.kv_page_bytes()

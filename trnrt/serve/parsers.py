@@ -698,6 +698,7 @@ class StreamParser:
         self._skip_nl = False  # drop the newlines that follow the end tag
         self._slot = _Slot()
         self._slots: list[_CallSlot] = []  # the calls of the open tool block, of a format other than GLM's
+        self._lead_cut = ""  # the blank line cut before the open tool block, given back if the block holds no call
         self._close_from = 0  # where the open tool block's search for its end tag resumes
         self._calls = 0
         # tags that end reasoning without its end tag
@@ -771,8 +772,9 @@ class StreamParser:
                     return _coalesce(out)
                 before, self._buf = self._buf[:i], self._buf[i + len(tag) :]
                 if self.tools and tag == f.opener:
+                    self._lead_cut = ""
                     if f.lead and before.endswith(f.lead):
-                        before = before[: -len(f.lead)]
+                        before, self._lead_cut = before[: -len(f.lead)], f.lead
                     if before.strip():
                         out.append({"content": before})
                     self._state, self._slot, self._slots = "block", _Slot(), []
@@ -1010,9 +1012,9 @@ class StreamParser:
             out.append({"tool_calls": [call]})
             self.saw_tool = True
         if done:
-            if not any(s.index is not None for s in self._slots):
-                out.append({"content": f.opener + body + closer})
-            self._slots = []
+            if not any(s.index is not None for s in self._slots):  # returned verbatim, its leading blank line too
+                out.append({"content": self._lead_cut + f.opener + body + closer})
+            self._slots, self._lead_cut = [], ""
         return out
 
     def _glm_block(self, body: str, done: bool, closer: str) -> list[dict]:

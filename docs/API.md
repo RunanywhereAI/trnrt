@@ -22,8 +22,10 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
   `"chat_template_kwargs": {"enable_thinking": false}` is refused. `"reasoning_effort"` sets how hard it reasons:
   `"low"`, `"high"` or `"max"`, the default. Other values are refused, since the template would answer them at max.
   The experimental families' templates take their own efforts, and refuse others with a 400 ([MODELS.md](MODELS.md)):
-  Qwen3.8-27B `"xhigh"` (its default), `"medium"` or `"low"`, and `enable_thinking`; DeepSeek-V4.1-Flash `"low"`,
-  `"medium"`, `"high"` (its default) or `"max"`, or an integer from 1 to 100.
+  Qwen3.8-27B `"xhigh"` (its default), `"medium"` or `"low"`; DeepSeek-V4.1-Flash `"low"`, `"medium"`, `"high"` (its
+  default) or `"max"`, or an integer from 1 to 100. Both templates also take `chat_template_kwargs.enable_thinking`,
+  whose `false` turns reasoning off. The Responses and Messages APIs below map onto the same fields, so the same values
+  apply there.
 - `max_tokens` counts reasoning too. Without it, a chat request may generate up to the rest of the context
   (`--max-model-len` minus the prompt); a completion stops at 16 tokens, the OpenAI API's default.
   A `max_new_tokens` in the checkpoint's `generation_config.json` caps both defaults (`--generation-config none`
@@ -118,7 +120,7 @@ prompt, sampling and GLM parsers apply, and its output comes back as Responses i
 | `input` (a string, or message, `reasoning`, `function_call` and `function_call_output` items), `instructions` | the chat messages; an assistant turn's items join into one assistant message |
 | `tools` (function tools), `tool_choice` | chat tools; `"auto"` and `"none"` (`"required"` and a named function are refused, as in chat) |
 | `max_output_tokens`, `temperature`, `top_p`, `stream`, `parallel_tool_calls`, `session_id`, the chat sampling extras | the same chat fields |
-| `reasoning.effort` | `reasoning_effort`: `"low"`, `"high"` or `"max"`, as in chat |
+| `reasoning.effort` | `reasoning_effort`: `"low"`, `"high"` or `"max"` for GLM-5.3-Flash, the served family's values otherwise, as in chat |
 | `reasoning.summary` | a `summary_text` that mirrors the reasoning (there is no summarizer) |
 | `include: ["reasoning.encrypted_content"]` | the reasoning text in the reasoning item's `encrypted_content`, not encrypted, so a client can send it back |
 
@@ -152,7 +154,7 @@ Anthropic client at `base_url="http://<host>:8000"`.
 | `tools` (custom tools: `name`, `description`, `input_schema`), `tool_choice` `auto` / `none`, `disable_parallel_tool_use` | chat tools, `tool_choice`, `parallel_tool_calls: false` |
 | `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stop_sequences`, `stream`, `session_id` | the same chat fields; `stop` |
 | `thinking` `{"type": "adaptive"}` or absent | GLM-5.3-Flash reasons as always |
-| `output_config.effort` | `reasoning_effort`: `"low"`, `"high"` or `"max"` |
+| `output_config.effort` | `reasoning_effort`: `"low"`, `"high"` or `"max"` for GLM-5.3-Flash, the served family's values otherwise, as in chat |
 
 The reply's content is a `thinking` block (with an empty `signature`), a `text` block and `tool_use` blocks.
 GLM-5.3-Flash always reasons, so the `thinking` block comes back whether or not the request set `thinking`.
@@ -162,7 +164,8 @@ splits them. Streamed, the events are Anthropic's: `message_start`, each block's
 (`thinking_delta`, `text_delta`, `input_json_delta`) and `content_block_stop`, then `message_delta` and `message_stop`.
 
 Errors use Anthropic's shape, `{"type": "error", "error": {"type": "invalid_request_error", "message": ...}}`. Refused
-with 400: `thinking` `{"type": "disabled"}` (the template cannot turn reasoning off), `{"type": "enabled"}` with
+with 400: `thinking` `{"type": "disabled"}` on GLM-5.3-Flash (its template cannot turn reasoning off; it becomes
+`enable_thinking` false for a family whose template takes it), `{"type": "enabled"}` with
 `budget_tokens` on an engine started without `--structured-outputs` (with it, the budget is enforced as
 `thinking_token_budget`), `tool_choice` `any` and `tool` (a tool-call grammar for GLM's format is not built),
 image and document blocks, `redacted_thinking`, a `tool_result` with `is_error` true (GLM's chat template cannot mark a

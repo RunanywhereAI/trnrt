@@ -21,12 +21,14 @@ No device number is published for an experimental model.
 
 - **Dispatch.** `config.json`'s first architecture picks the family (`trnrt/models/families.py`), and its module is
   imported only then. GLM-5.3-Flash is tried first, so its configuration, classes and import order are unchanged.
-- **Decoder.** Each family subclasses `trnrt/models/plain.py`'s `PlainDecoder`: one residual stream per token, the
-  runner's graph entry points and cache contract. A family's layers are flat modules whose arithmetic reads their own
-  tensors, so the runner can trace runs of layers as it does for GLM-5.3-Flash.
+- **Decoder.** Each family subclasses `trnrt/models/plain.py`'s `PlainDecoder`, which gives the runner's graph entry
+  points and cache contract. By default it is one residual stream per token, with flat layers whose arithmetic reads
+  their own tensors, so the runner traces runs of layers as it does for GLM-5.3-Flash. DeepSeek-V4.1-Flash overrides
+  both: it keeps its four hyper-connection streams, and its `group_fn` closes over its layers (prefill runs as one
+  graph over all of them).
 - **Engine.** A model whose every layer attends over its KV cache (GLM-5.3) has no recurrent state. The scheduler
-  then resumes any cached page-aligned prefix and takes no state checkpoints. The host cache tier holds state
-  checkpoints and is refused for such a model for now.
+  then resumes any cached page-aligned prefix and takes no state checkpoints. The host cache tier restores prefixes
+  from state checkpoints, so such a model runs without it (the engine logs that it is off).
 - **Chat.** Each family names its reasoning and tool-call parsers and its default `--served-model-name`
   (`/model_info` reports the parsers).
 
@@ -39,7 +41,7 @@ No device number is published for an experimental model.
 |---|---|
 | Code | `trnrt/models/qwen3_5.py` (config, decoder, loader), `gdn.py` (Gated DeltaNet), `gqa.py` (gated attention) |
 | Reference | transformers 5.17.0 `qwen3_5` |
-| Checked on CPU, fp32 | each mixer for chunked prefill, decode, prefill then decode, an in-chunk state checkpoint and resume, at 2e-5; shards at tp 2, 4 and 8 summing to tp 1; one layer at the real head geometry; the whole model's logits at every position at 5e-5; greedy through the engine at tp 1 and 2 equal to transformers; a prefix hit resumed from a state checkpoint equal to cold |
+| Checked on CPU, fp32 | each mixer for chunked prefill, decode, prefill then decode, an in-chunk state checkpoint and resume, at 2e-5; shards summing to tp 1, at tp 2 for Gated DeltaNet and tp 2, 4 and 8 for attention; one layer at the real head geometry; the whole model's logits at every position at 5e-5; greedy through the engine at tp 1 and 2 equal to transformers; a prefix hit resumed from a state checkpoint equal to cold |
 | Checkpoint | the released composite layout (`model.language_model.*`): the released `config.json` parses to 48 + 16 layers, and the loader reads 851 of its 1,199 tensors, skipping the 333 vision and 15 MTP tensors (`tests/test_qwen3_5_checkpoint.py`, against the released tensor names) |
 | Chat | `qwen3` reasoning, `qwen3_coder` tool calls; `reasoning_effort` `xhigh`, `medium` or `low` |
 | Not yet | the MTP head, FP8 checkpoints, the vision tower, the MoE variant |
@@ -56,7 +58,7 @@ expert). FP8 with 128 x 128 block scales.
 | Code | `trnrt/models/glm_moe_dsa.py` (config, decoder, MoE, loader), `mla_rope.py` (latent attention, indexer, IndexShare), `topk.py` (the exact top-k mask) |
 | Reference | transformers 5.17.0 `glm_moe_dsa` |
 | Checked on CPU, fp32 | reduced configuration (hidden 128, 6 layers, 8 experts, `index_topk` 8, so the sparse selection and IndexShare decide the result): each layer's hidden states at 1e-4 over chunked prefill and batched decode, and its selections equal to the reference's; the whole model's logits at every position at tp 1, 2 and 4; FP8 block-scaled checkpoints at 1e-4; greedy through the engine equal to transformers; a prefix hit equal to cold |
-| Cache | per layer one latent "head": K the 512-wide latent, V the 64-wide rotated key plus the 128-wide indexer key |
+| Cache | per layer one latent "head": K the 512-wide latent; V the 64-wide rotated key, plus the 128-wide indexer key on the 21 layers that run their own indexer (the 57 IndexShare layers store none) |
 | Chat | GLM's `glm45` reasoning and `glm47` tool calls, as GLM-5.3-Flash |
 | Not yet | the MTP layer, YaRN RoPE scaling, a MoE route run at tp 64 on a device (the default expert path is a CPU path) |
 | Device path, opt-in | `TRNRT_GLM_MOE_EP=1` holds whole FP8 experts per rank and runs the routed experts through the expert-parallel kernel (`trnrt/kernels/moe_ep.py`), its emulation on the CPU: at tp 2 and 4 it gives the tensor-parallel layout's greedy tokens, its logits within 0.05 of it (the kernel rounds to bf16 where the device does, and a near-tie between two experts' scores can flip a route under that rounding). The kernel bodies are traced on a bounds-checking stub, never compiled; `tools/check_moe_ep.py` checks them on a NeuronCore |

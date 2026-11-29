@@ -126,7 +126,7 @@ def test_each_rank_computes_only_its_own_experts(ckpt, monkeypatch):
 
 def test_the_default_is_off_and_changes_nothing(ckpt, monkeypatch):
     _, path = ckpt
-    assert os.environ.get("TRNRT_GLM_MOE_EP") != "1" and glm_moe_dsa.MOE_EP is False
+    monkeypatch.setattr(glm_moe_dsa, "MOE_EP", False)  # the default, even if the suite runs with the opt-in set
     model = load_model(path, ModelConfig.from_pretrained(path), torch.float32, torch.device("cpu"), 64, keep_fp8=True)
     layer = model.layers[2]
     assert not layer.ep and layer.w_gu.shape == (8, 2 * 128, 512) and not hasattr(layer, "ep_gu")

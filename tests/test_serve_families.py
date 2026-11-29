@@ -210,7 +210,11 @@ def test_deepseek_chat_mode_starts_in_the_answer(serve):
     msg = _chat(client, chat_template_kwargs={"thinking_mode": "chat"}).json()["choices"][0]["message"]
     assert "reasoning_content" not in msg and msg["content"] == "Paris is sunny.\n\n"  # kept as written
     assert eng.tokenizer.decode(eng.added[-1].prompt_ids).endswith("<｜Assistant｜></think>")
-    client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "x"}], "enable_thinking": False})
+    # enable_thinking belongs in chat_template_kwargs: at the top level it is an unknown field, refused by name
+    r = client.post(
+        "/v1/chat/completions", json={"messages": [{"role": "user", "content": "x"}], "enable_thinking": False}
+    )
+    assert r.status_code == 400 and "enable_thinking" in r.json()["detail"]
 
 
 @pytest.mark.parametrize(
