@@ -63,7 +63,8 @@ def _softplus(x: torch.Tensor) -> torch.Tensor:
 
 
 def _l2norm(x: torch.Tensor) -> torch.Tensor:
-    """transformers' l2norm (eps 1e-6 added to the sum of squares), applied in the input dtype."""
+    """transformers' l2norm (eps 1e-6 added to the sum of squares). The caller widens to fp32 first, as transformers'
+    torch_chunk_gated_delta_rule does: squaring in a 16-bit dtype can overflow."""
     return x * torch.rsqrt((x * x).sum(-1, keepdim=True) + 1e-6)
 
 
@@ -321,7 +322,7 @@ def mix(model, layer, x: torch.Tensor, positions: torch.Tensor, slot_mapping: to
     z = F.linear(x, layer.in_z).reshape(T, nv, dv)
     beta = torch.sigmoid(F.linear(x, layer.in_b)).float()
     g = -torch.exp(layer.A_log) * _softplus(F.linear(x, layer.in_a).float() + layer.dt_bias)  # [T, nv]
-    q, k = _l2norm(q).float(), _l2norm(k).float()
+    q, k = _l2norm(q.float()), _l2norm(k.float())
     q = q * dk**-0.5
     v = v.float()
     scan = _nki_chunk if kernel_takes(sp, x) else chunk_scan

@@ -71,6 +71,9 @@ def config_from_hf(cls: type[ModelConfig], c: dict, eos_ids: tuple[int, ...]) ->
     rope = dict(t.get("rope_parameters") or {})
     if rope.get("rope_type", "default") != "default":
         raise NotImplementedError(f"rope type {rope.get('rope_type')!r}")
+    scaling = t.get("rope_scaling") or c.get("rope_scaling")  # the older spelling transformers still reads
+    if scaling and (scaling.get("rope_type") or scaling.get("type") or "default") != "default":
+        raise NotImplementedError(f"rope_scaling {scaling!r} (only the default rotary embedding is served)")
     theta = float(rope.get("rope_theta", t.get("rope_theta", 10000.0)))
     prf = float(rope.get("partial_rotary_factor", t.get("partial_rotary_factor", 0.25)))
     n = t["num_hidden_layers"]

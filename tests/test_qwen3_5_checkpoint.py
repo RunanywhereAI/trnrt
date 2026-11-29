@@ -143,6 +143,8 @@ def text(**over):
         ({"hidden_act": "gelu"}, "hidden_act"),
         ({"attention_bias": True}, "attention_bias"),
         ({"rope_parameters": {"rope_type": "yarn", "rope_theta": 1e6, "factor": 4.0}}, "rope type"),
+        ({"rope_parameters": None, "rope_scaling": {"rope_type": "linear", "factor": 2.0}}, "rope_scaling"),
+        ({"rope_parameters": None, "rope_scaling": {"type": "dynamic", "factor": 2.0}}, "rope_scaling"),
         ({"layer_types": ["sliding_attention"] * 64}, "layer type"),
         ({"quantization_config": {"quant_method": "fp8"}}, "quantized"),
     ],
