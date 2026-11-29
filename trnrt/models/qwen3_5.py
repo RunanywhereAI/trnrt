@@ -68,16 +68,15 @@ def config_from_hf(cls: type[ModelConfig], c: dict, eos_ids: tuple[int, ...]) ->
         raise NotImplementedError("attn_output_gate false (the attention layers here always carry the output gate)")
     if t.get("attention_bias"):
         raise NotImplementedError("attention_bias (q / k / v / o projections here have no bias)")
-    rope = dict(t.get("rope_parameters") or {})
-    if rope.get("rope_type", "default") != "default":
-        raise NotImplementedError(f"rope type {rope.get('rope_type')!r}")
-    scaling = t.get("rope_scaling") or c.get("rope_scaling")  # the older spelling transformers still reads
-    if scaling and (scaling.get("rope_type") or scaling.get("type") or "default") != "default":
-        raise NotImplementedError(f"rope_scaling {scaling!r} (only the default rotary embedding is served)")
-    # rope_parameters first, then the older rope_scaling, then the top level, as transformers reads a config
-    legacy = scaling or {}
-    theta = float(rope.get("rope_theta", legacy.get("rope_theta", t.get("rope_theta", 10000.0))))
-    prf = float(rope.get("partial_rotary_factor", legacy.get("partial_rotary_factor", t.get("partial_rotary_factor", 0.25))))
+    # transformers' rule: a non-empty older rope_scaling replaces rope_parameters; the top-level rope_theta fills a theta
+    # still missing (transformers' configuration_utils standardize_rope_params)
+    scaling = t.get("rope_scaling") or c.get("rope_scaling")
+    rope = dict(scaling) if scaling else dict(t.get("rope_parameters") or {})
+    if (rope.get("rope_type") or rope.get("type") or "default") != "default":
+        raise NotImplementedError(f"rope type {rope.get('rope_type') or rope.get('type')!r} (rope_parameters / "
+                                  f"rope_scaling: only the default rotary embedding is served)")
+    theta = float(rope.get("rope_theta", t.get("rope_theta", 10000.0)))
+    prf = float(rope.get("partial_rotary_factor", t.get("partial_rotary_factor", 0.25)))
     n = t["num_hidden_layers"]
     interval = t.get("full_attention_interval", 4)
     types = t.get("layer_types") or ["linear_attention" if (i + 1) % interval else "full_attention" for i in range(n)]
