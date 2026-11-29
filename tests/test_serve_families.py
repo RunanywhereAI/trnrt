@@ -301,6 +301,11 @@ def cli(monkeypatch):
         (DEEPSEEK, [], "deepseek"),
         (QWEN, ["--served-model-name", "mine"], "mine"),
         (None, ["--served-model-name", "mine"], "mine"),
+        (
+            None,
+            ["--served-model-name", ""],
+            "",
+        ),  # an explicit empty name is kept, as before the default followed families
     ],
 )
 def test_the_served_model_name_defaults_to_the_familys(cli, arch, extra, name):

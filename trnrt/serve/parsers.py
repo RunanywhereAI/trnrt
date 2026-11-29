@@ -775,7 +775,7 @@ class StreamParser:
                     self._lead_cut = ""
                     if f.lead and before.endswith(f.lead):
                         before, self._lead_cut = before[: -len(f.lead)], f.lead
-                    if before.strip():
+                    if before.strip() or (before and not f.strip_content):  # a verbatim format keeps even whitespace
                         out.append({"content": before})
                     self._state, self._slot, self._slots = "block", _Slot(), []
                     continue

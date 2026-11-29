@@ -166,7 +166,7 @@ class Qwen35ForCausalLM(PlainDecoder):
 
     def mixer(self, layer, x, positions, slot_mapping, table, bias, state_slot):
         if isinstance(layer.spec, LinearSpec):
-            out = gdn.mix(self, layer, x, positions, slot_mapping, state_slot)
+            out = gdn.mix(self, layer, x, positions, slot_mapping, state_slot, chunk=table.dim() == 1)
         else:
             out = gqa.attend(self, layer, x, positions, slot_mapping, table, bias)
         return self._all_reduce(out)

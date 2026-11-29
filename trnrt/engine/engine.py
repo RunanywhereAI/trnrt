@@ -397,6 +397,13 @@ class LLMEngine:
         # boundary in decode, and a checkpoint a newer one dominates is freed when its path is released. A model with no
         # recurrent state (every layer attends over its KV cache: models/families.py) resumes any cached page-aligned
         # prefix and has no state pool.
+        # GLM-5.3-Flash is served with its linear-attention layers: a truncation of it that keeps none (num_layers) is
+        # refused as before. Only a family of models/families.py may have no recurrent state.
+        if self.runner.state is None:
+            from ..models import families
+
+            if families.module(self.mcfg.architecture) is None:
+                raise ValueError("TrnRT serves models with linear-attention layers: this model has no recurrent state")
         # The host cache tier restores a prefix from a state checkpoint, so it serves recurrent models only: every preset
         # sets host_cache_gb, and a model without recurrent state runs without the tier rather than refusing to start.
         host_tier_on = cfg.host_cache_gb > 0 and self.runner.state is not None

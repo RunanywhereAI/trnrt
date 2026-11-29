@@ -666,7 +666,7 @@ def test_dequantize_first_kernel_with_wide_passes(monkeypatch, El, H, Im, E, K, 
 
 
 def test_small_lane_stacks_end_at_the_last_h_tile(monkeypatch):
-    """The fix this port carries: at H 6144 a 16-lane pass stacks 512 / 16 = 32 h-tiles in PSUM, and CT = 48 is
+    """At H 6144 a 16-lane pass stacks 512 / 16 = 32 h-tiles in PSUM, and CT = 48 is
     32 + 16, so the second stack is 16 wide and ends at CT (a stack of 32 would read tiles 48 .. 63, past H). The
     traced PSUM tiles of the small-lane pass hold stacks of exactly those widths and no other."""
     stub, _ = _trace(monkeypatch, "small", 4, 6144, 2048, 256, 8, 128, True)

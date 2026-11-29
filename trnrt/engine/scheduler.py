@@ -827,7 +827,9 @@ class Scheduler:
 
     def _junctions_ahead(self, req: Request, cached: int) -> list[int]:
         """The page-aligned prefixes `req` shares with other waiting or running requests, past what it
-        resumes from: distinct lengths, the shortest (most widely shared) MAX_AHEAD."""
+        resumes from: distinct lengths, the shortest (most widely shared) MAX_AHEAD. None without recurrent state."""
+        if not self.cfg.recurrent:
+            return []
         out = set()
         for other in list(self.waiting) + self.running:
             if other is not req:

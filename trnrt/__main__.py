@@ -855,7 +855,9 @@ def cmd_engine(argv: list[str]) -> int:
 
     app = build_app(
         eng,
-        a.served_model_name or serving_names(getattr(getattr(eng, "mcfg", None), "architecture", None))[2],
+        a.served_model_name
+        if a.served_model_name is not None
+        else serving_names(getattr(getattr(eng, "mcfg", None), "architecture", None))[2],
         preset=parse_engine_args(argv).preset,
         name=f"engine-{a.port}",
         generation_config=a.generation_config,

@@ -129,3 +129,14 @@ def test_host_cache_tier_is_off_without_recurrent_state(ckpt, caplog):
     prompt = list(range(3, 12))
     (r,) = eng.generate([prompt], SamplingParams(temperature=0.0, max_new_tokens=3, ignore_eos=True))
     assert r.output_ids == _greedy_ref(w, c, prompt, 3)
+
+
+def test_a_flash_truncation_without_recurrent_state_is_still_refused(tmp_path):
+    """GLM-5.3-Flash keeps its refusal of a model with no recurrent state: truncated to no layers (num_layers 0) it has
+    none, and only a family of models/families.py is served without one."""
+    from tests import test_glm5_next as glm
+
+    path = str(tmp_path)
+    glm.build(path, layers=2)
+    with pytest.raises(ValueError, match="no recurrent state"):
+        _engine(path, num_layers=0)

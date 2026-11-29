@@ -242,3 +242,14 @@ def test_a_block_with_no_call_comes_back_verbatim_with_its_blank_line():
     for cuts in chunkings(out):
         _, content, calls = collect(stream(out, cuts, **KW))
         assert content == out and calls == []
+
+
+def test_whitespace_before_a_call_block_streams_as_the_whole_parse_keeps_it():
+    """DeepSeek's content is verbatim: a space before the blank line that leads a calls block is content whether it
+    arrives in the same chunk as the block or in an earlier one."""
+    out = "A " + block(invoke("read", [("filePath", "true", "x")]))
+    whole = parse_full(out, **KW)["content"]
+    assert whole == "A "
+    for cuts in chunkings(out):
+        _, content, _ = collect(stream(out, cuts, **KW))
+        assert content == whole, cuts

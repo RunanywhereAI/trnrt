@@ -256,9 +256,11 @@ def load_mixer(layer: nn.Module, spec: LinearSpec, ck, pre: str, rank: int, tp: 
 
 
 def mix(model, layer, x: torch.Tensor, positions: torch.Tensor, slot_mapping: torch.Tensor,
-        state_slot: torch.Tensor | None) -> torch.Tensor:
+        state_slot: torch.Tensor | None, chunk: bool | None = None) -> torch.Tensor:
     """The mixer on a normalised input x [T, H]: the output projection before its all-reduce (see the module docstring
-    for the batch forms)."""
+    for the batch forms). chunk: whether the call is one sequence's prefill chunk (the decoder passes it from the block
+    table's rank, [P] against [B, P]); None tells the forms apart by the state slot's length, which cannot tell a chunk
+    of 3 rows with a [row, ckpt_row, k] slot from a decode of 3 rows."""
     sp = layer.spec
     dt = model.dtype
     T, K = x.shape[0], sp.conv_kernel
@@ -269,11 +271,11 @@ def mix(model, layer, x: torch.Tensor, positions: torch.Tensor, slot_mapping: to
         form = "sequence"
     elif state_slot.dim() != 1:
         raise ValueError(f"state_slot {tuple(state_slot.shape)} matches no batch form of {T} tokens")
-    elif state_slot.shape[0] == T:
+    elif state_slot.shape[0] == T and chunk is not True:
         form = "decode"
     elif state_slot.shape[0] == 1:
         form = "chunk"
-    elif state_slot.shape[0] == 3 and T > 3:
+    elif state_slot.shape[0] == 3 and (T > 3 or chunk is True):
         # [the sequence's row, the checkpoint's row, k]: the state and conv window after the chunk's first k real rows
         # also go to the checkpoint's row, so a later turn resumes there without the prefill having been split.
         form = "chunk"

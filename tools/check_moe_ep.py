@@ -71,6 +71,8 @@ def build_routing(T: int, K: int, E: int, first_local: int, skew: bool, seed: in
 def compare(got: torch.Tensor, want: torch.Tensor) -> tuple[float, int, bool]:
     """(largest difference as a share of want's largest magnitude, values that differ, all of got finite)."""
     got, want = got.float(), want.float()
+    if got.shape != want.shape:  # a short or long output must not broadcast into a passing comparison
+        return float("inf"), -1, False
     finite = bool(torch.isfinite(got).all())
     scale = want.abs().max().item() or 1.0
     diff = (got - want).abs()

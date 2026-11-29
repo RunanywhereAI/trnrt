@@ -85,6 +85,17 @@ def test_chunked_prefill_and_batched_decode_match_transformers(tiny):
     assert worst < LOGIT_TOL, worst
 
 
+def test_prefill_chunks_of_one_to_three_rows_are_chunks(tiny):
+    """A prefill chunk of 1, 2 or 3 rows carries the runner's [row, ckpt_row, k] state slot, whose length equals a decode
+    batch's of 3: the block table's rank ([P], not [B, P]) makes it a chunk. Every position against transformers."""
+    hf, path = tiny
+    A = ids(18, 9)
+    want = hf_logits(hf, A)
+    for chunk in (1, 2, 3):
+        got = prefill_all(Harness(ours(path)), A, seq=0, chunk=chunk)
+        assert (got - want).abs().max().item() < LOGIT_TOL, chunk
+
+
 def test_decode_from_position_zero_one_token_at_a_time(tiny):
     """No prefill: every token of a sequence is a decode step, the first one from zero state."""
     hf, path = tiny

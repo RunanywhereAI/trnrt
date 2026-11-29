@@ -83,7 +83,8 @@ families built the way the table below describes ([MODELS.md](MODELS.md)). The m
 
 The router, the page pool, the sampler, tensor parallelism and the compile cache layout do not depend on the model.
 The compile pipeline's load-time decisions (`trnrt compile decisions`) know GLM-5.3-Flash's MoE only. A new family is
-imported lazily and edits none of GLM-5.3-Flash's traced files beyond the two dispatch lines, so its graphs and
-compile cache stay as they are; a change to a shared traced file needs `tools/graph_equiv.py` evidence. Open a
+imported lazily and edits none of GLM-5.3-Flash's traced files beyond the two host-side dispatch lines, so its graphs
+and compile cache are expected to stay as they are; that holds as proven only once `tools/graph_equiv.py` and identical
+cache-key lists show it, which a change to a shared traced file always needs. Open a
 [model request](https://github.com/RunanywhereAI/trnrt/issues/new?template=30-model-request.yml) to discuss a family
 before starting on one.
