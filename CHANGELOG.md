@@ -10,7 +10,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 - Three experimental model families: Qwen3.8-27B (`Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM`), GLM-5.3
   (`GlmMoeDsaForCausalLM`) and DeepSeek-V4.1-Flash (`DeepseekV41ForCausalLM`). Each matches an upstream reference on
   CPU on reduced random configurations (transformers 5.17.0 for the first two; for the third, DeepSeek's released
-  inference code run in fp32 with its stale index-key read corrected and its activation quantisation off) and none
+  inference code run in fp32 with its stale index-key read corrected, the decoder following its activation roundings by
+  default, `TRNRT_DSV41_QUANTIZE=0` turning them off) and none
   has run on Trainium2 yet ([docs/MODELS.md](docs/MODELS.md)). GLM-5.3-Flash's code paths are unchanged.
 - The model family is chosen from `config.json`'s architecture (`trnrt/models/families.py`); a family's module is
   imported only when its architecture is named. The families share a single-stream decoder base
