@@ -309,10 +309,12 @@ def test_fused_fp8_experts_load_like_per_expert_ones(ref_dir, tmp_path, tp, keep
 
 @pytest.mark.parametrize("tp", [1, 2])
 @pytest.mark.parametrize("keep_fp8", [False, True])
-def test_fused_fp8_expert_scales_are_applied_on_every_tp_shard(ref_dir, tmp_path, tp, keep_fp8):
+@pytest.mark.parametrize("quantized", ["both", "gate_up", "down"])
+def test_fused_fp8_expert_scales_are_applied_on_every_tp_shard(ref_dir, tmp_path, tp, keep_fp8, quantized):
     """FP8 weights of 1 with distinct scales: the gate rows' scales 0.25 (c + 1) and the up rows' 0.5 (c + 1) for input
     block c, the down weight's 0.125 (rb + 1) (e + 1) for output row block rb of expert e. Each tp shard's expert
-    tensors, dequantized, hold exactly those values for its rows (gate and up halves) and columns (down)."""
+    tensors, dequantized, hold those values for its rows (gate and up halves) and columns (down). quantized: which
+    fused tensors are FP8 with scales; the other is stored plain (all values 1.0) and must load with every value 1.0."""
     from trnrt.models.glm_moe_dsa import dequant_blocks
 
     _, path = ref_dir
@@ -322,12 +324,16 @@ def test_fused_fp8_expert_scales_are_applied_on_every_tp_shard(ref_dir, tmp_path
         for e in range(8):
             for n in ("gate", "up", "down"):
                 del w[f"{p}{e}.{n}_proj.weight"]
-        w[p + "gate_up_proj"] = torch.ones(8, 64, 128).to(torch.float8_e4m3fn)
-        gate = 0.25 * (1 + torch.arange(4.0))
-        w[p + "gate_up_proj_scale_inv"] = torch.stack([gate, 2 * gate]).expand(8, 2, 4).contiguous()
-        w[p + "down_proj"] = torch.ones(8, 128, 32).to(torch.float8_e4m3fn)
-        rb = 0.125 * (1 + torch.arange(4.0))
-        w[p + "down_proj_scale_inv"] = (rb.view(1, 4, 1) * (1 + torch.arange(8.0)).view(8, 1, 1)).contiguous()
+        w[p + "gate_up_proj"] = torch.ones(8, 64, 128)
+        w[p + "down_proj"] = torch.ones(8, 128, 32)
+        if quantized in ("both", "gate_up"):
+            w[p + "gate_up_proj"] = w[p + "gate_up_proj"].to(torch.float8_e4m3fn)
+            gate = 0.25 * (1 + torch.arange(4.0))
+            w[p + "gate_up_proj_scale_inv"] = torch.stack([gate, 2 * gate]).expand(8, 2, 4).contiguous()
+        if quantized in ("both", "down"):
+            w[p + "down_proj"] = w[p + "down_proj"].to(torch.float8_e4m3fn)
+            rb = 0.125 * (1 + torch.arange(4.0))
+            w[p + "down_proj_scale_inv"] = (rb.view(1, 4, 1) * (1 + torch.arange(8.0)).view(8, 1, 1)).contiguous()
     d = tmp_path / "fused_ones"
     d.mkdir()
     save_file(w, str(d / "model.safetensors"), metadata={"format": "pt"})
@@ -347,8 +353,11 @@ def test_fused_fp8_expert_scales_are_applied_on_every_tp_shard(ref_dir, tmp_path
             dn = dequant_blocks(
                 layer.w_down[e], None if layer.w_down_scale is None else layer.w_down_scale[e], torch.float32, 32
             )
-            assert torch.equal(gu, torch.cat([want_gu[:32][sl], want_gu[32:][sl]])), (r, e)
-            assert torch.equal(dn, want_dn[:, sl] * (e + 1)), (r, e)
+            want_g = torch.cat([want_gu[:32][sl], want_gu[32:][sl]]) if quantized != "down" else torch.ones_like(gu)
+            want_d = want_dn[:, sl] * (e + 1) if quantized != "gate_up" else torch.ones_like(dn)
+            # an unquantized tensor is quantized again when the model keeps FP8: ones to within one rounding
+            torch.testing.assert_close(gu, want_g, atol=0, rtol=1e-6)
+            torch.testing.assert_close(dn, want_d, atol=0, rtol=1e-6)
 
 
 def test_fused_expert_scale_rows():
@@ -365,3 +374,18 @@ def test_fused_expert_scale_rows():
     assert rows == [1.0] * 32 + [2.0] * 32 + [3.0] * 32 and rows[47:49] == [2.0, 2.0]
     with pytest.raises(ValueError, match="block rows"):
         _fused_row_scales(torch.ones(5, 1), 32, 32)
+
+
+def test_a_fused_fp8_weight_without_its_scale_is_refused(ref_dir, tmp_path):
+    _, path = ref_dir
+    w = load_file(os.path.join(path, "model.safetensors"))
+    p = "model.layers.2.mlp.experts."
+    for e in range(8):
+        for n in ("gate", "up", "down"):
+            del w[f"{p}{e}.{n}_proj.weight"]
+    w[p + "gate_up_proj"] = torch.ones(8, 64, 128).to(torch.float8_e4m3fn)  # FP8, no gate_up_proj_scale_inv
+    w[p + "down_proj"] = torch.ones(8, 128, 32)
+    save_file(w, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    (tmp_path / "config.json").write_text((Path(path) / "config.json").read_text())
+    with pytest.raises(KeyError, match="gate_up_proj: an FP8 weight needs its _scale_inv"):
+        _load(str(tmp_path))

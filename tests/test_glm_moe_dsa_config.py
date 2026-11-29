@@ -184,3 +184,52 @@ def test_the_defaults_table_is_the_transformers_class():
     from trnrt.models.glm_moe_dsa import HF_DEFAULTS
 
     assert {k: getattr(GlmMoeDsaConfig(), k) for k in HF_DEFAULTS} == HF_DEFAULTS
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"num_experts": 8},
+        {"num_local_experts": 7},
+        {"n_routed_experts": 5, "num_experts": 8},
+        {"n_routed_experts": 5, "num_local_experts": 7},
+        {"num_experts": 8, "num_local_experts": 7},
+        {"num_experts": None},
+    ],
+)
+def test_the_expert_count_aliases_are_honoured_before_the_default(fields):
+    """transformers' GlmMoeDsaConfig takes num_experts and num_local_experts (attribute_map) for n_routed_experts; an
+    absent n_routed_experts then falls to its default only when neither is given."""
+    from transformers import GlmMoeDsaConfig
+
+    c = _c()
+    del c["n_routed_experts"]
+    c.update(fields)
+    assert ModelConfig.from_config_dict(c).num_experts == GlmMoeDsaConfig(**fields).n_routed_experts
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"rope_scaling": {"rope_type": "default", "rope_theta": 123456}},
+        {"rope_theta": 777},
+        {"rope_theta": 777, "rope_scaling": {"rope_type": "default", "rope_theta": 123456}},
+        {
+            "rope_parameters": {"rope_theta": 5.0, "rope_type": "default"},
+            "rope_scaling": {"rope_type": "default", "rope_theta": 123456},
+        },
+        {"rope_theta": 777, "rope_parameters": {"rope_type": "default"}},
+        {"rope_scaling": {"rope_type": "default"}, "rope_theta": 9},
+        {"rope_parameters": {"rope_theta": 5.0, "rope_type": "default"}, "rope_theta": 777},
+        {"rope_scaling": {"type": "default"}},
+    ],
+)
+def test_rope_theta_is_standardized_as_transformers_does(fields):
+    """A non-empty rope_scaling replaces rope_parameters; the top-level rope_theta fills a theta that is missing from
+    the result; 10000 fills what is still missing (transformers' convert_rope_params_to_dict)."""
+    from transformers import GlmMoeDsaConfig
+
+    c = _c()
+    del c["rope_parameters"]
+    c.update(fields)
+    assert ModelConfig.from_config_dict(c).rope_theta == GlmMoeDsaConfig(**fields).rope_parameters["rope_theta"]

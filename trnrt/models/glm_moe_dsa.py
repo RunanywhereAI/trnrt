@@ -74,6 +74,10 @@ HF_DEFAULTS = dict(routed_scaling_factor=2.5, n_routed_experts=256, num_experts_
 
 
 def _get(c: dict, key: str):
+    if key == "n_routed_experts":  # the aliases GlmMoeDsaConfig takes (attribute_map, and __post_init__'s num_experts)
+        for alias in ("num_local_experts", "num_experts"):
+            if c.get(alias) is not None:
+                return c[alias]
     return HF_DEFAULTS[key] if c.get(key) is None else c[key]
 
 
@@ -103,13 +107,14 @@ def config_from_hf(cls, c: dict, eos_ids: tuple[int, ...] = ()) -> GlmMoeDsaConf
         raise NotImplementedError("only sigmoid / noaux_tc routing (GlmMoeDsaTopkRouter)")
     if not c.get("indexer_rope_interleave", True):
         raise NotImplementedError("indexer_rope_interleave=false (the indexer applies interleaved RoPE)")
-    rp = dict(c.get("rope_parameters") or {})
+    # transformers (modeling_rope_utils.convert_rope_params_to_dict): a non-empty legacy rope_scaling replaces
+    # rope_parameters; the top-level rope_theta only fills a missing theta, and 10000 a missing one after that.
+    name = "rope_scaling" if c.get("rope_scaling") else "rope_parameters"
+    rp = dict(c.get(name) or {})
     rp.setdefault("rope_theta", c.get("rope_theta", 10000.0))
-    # the legacy rope_scaling field counts too: a config that only has it must not be read as plain RoPE
-    for name, d in (("rope_parameters", rp), ("rope_scaling", dict(c.get("rope_scaling") or {}))):
-        kind = d.get("rope_type", d.get("type", "default"))
-        if kind != "default":
-            raise NotImplementedError(f"rope scaling {kind!r} in {name} (default RoPE only)")
+    kind = rp.get("rope_type", rp.get("type", "default"))
+    if kind != "default":
+        raise NotImplementedError(f"rope scaling {kind!r} in {name} (default RoPE only)")
     types = indexer_types(c, n)
     if len(types) != n or any(t not in ("full", "shared") for t in types):
         raise ValueError(f"indexer_types must name each of the {n} layers 'full' or 'shared', got {types}")
@@ -385,14 +390,16 @@ def _load_experts(layer, ck, pre: str, cfg: GlmMoeDsaConfig, rank: int, tp: int,
         gu, down = ck.get(m + "gate_up_proj"), ck.get(m + "down_proj")
         sgu = ck.get(m + "gate_up_proj_scale_inv").float() if m + "gate_up_proj_scale_inv" in ck else None
         sdn = ck.get(m + "down_proj_scale_inv").float() if m + "down_proj_scale_inv" in ck else None
-        if (sgu is None) != (gu.dtype != FP8) or (sdn is None) != (down.dtype != FP8):
-            raise KeyError(f"{m}gate_up_proj / down_proj: FP8 weights need their *_scale_inv tensors, and only they")
+        # Each fused tensor on its own: FP8 with its *_scale_inv, or not quantized at all (one may be either)
+        for name, t, sc in ((m + "gate_up_proj", gu, sgu), (m + "down_proj", down, sdn)):
+            if (sc is None) != (t.dtype != FP8):
+                raise KeyError(f"{name}: an FP8 weight needs its _scale_inv tensor, and only an FP8 weight has one")
         for e in range(E):
-            if sgu is None:
-                g, gs, u, us, d, ds = gu[e][sl], None, gu[e][I:][sl], None, down[e][:, sl], None
-            else:
+            g, u, gs, us, d, ds = gu[e][sl], gu[e][I:][sl], None, None, down[e][:, sl], None
+            if sgu is not None:
                 rows = _fused_row_scales(sgu[e], I, bk or 128)  # [2 I, H / bk]: gate rows, then up rows
-                g, gs, u, us = gu[e][sl], rows[sl], gu[e][I:][sl], rows[I:][sl]
+                gs, us = rows[sl], rows[I:][sl]
+            if sdn is not None:
                 d, ds = _shard_cols(down[e], sdn[e].repeat_interleave(bk or 128, dim=0)[: down.shape[1]], sl, bk or 128)
             put(_Slot(layer.w_gu, e), _slot(layer.w_gu_scale, e), *concat_parts([(g, gs), (u, us)], bk or 128))
             put(_Slot(layer.w_down, e), _slot(layer.w_down_scale, e), d, ds)
