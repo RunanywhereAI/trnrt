@@ -253,3 +253,13 @@ def test_whitespace_before_a_call_block_streams_as_the_whole_parse_keeps_it():
     for cuts in chunkings(out):
         _, content, _ = collect(stream(out, cuts, **KW))
         assert content == whole, cuts
+
+
+@pytest.mark.parametrize("pre", ["  ", "\n", "A "])
+def test_blank_content_before_a_call_is_kept_as_the_reference_keeps_it(pre):
+    """Whitespace-only content before a calls block is content in DeepSeek's encoding.py, whole and streamed."""
+    out = pre + block(invoke("read", [("filePath", "true", "x")]))
+    want = E.parse_message_from_completion_text(out, "chat")["content"]
+    assert parse_full(out, **KW)["content"] == want == pre
+    for cuts in chunkings(out):
+        assert collect(stream(out, cuts, **KW))[1] == want

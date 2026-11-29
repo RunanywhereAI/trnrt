@@ -103,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
             "--total-experts must be a positive multiple of --experts, --rank in 0 .. total / experts - 1, "
             "and --topk in 1 .. --total-experts"
         )
+    if any(r <= 0 for r in args.rows):
+        ap.error("every --rows count must be positive")
     tp = E // El
     first = args.rank * El
     ws = build_experts(El, args.hidden, args.inter, args.seed, args.per_row)

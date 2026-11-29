@@ -1108,8 +1108,9 @@ def parse_full(
             by_index[c["index"]]["function"]["arguments"] += c["function"]["arguments"]
     calls = [by_index[i] for i in sorted(by_index)]
     if calls:
-        # content is stripped when calls were made (a format that keeps it verbatim drops only blank content)
-        content = content.strip() if p.tfmt.strip_content else (content if content.strip() else "")
+        # content is stripped when calls were made; a format that keeps it verbatim keeps even blank content, as
+        # DeepSeek's encoding.py does, and as the stream sends it
+        content = content.strip() if p.tfmt.strip_content else content
     elif "reasoning_content" in msg and not verbatim:
         content = content.strip("\n")
     msg["content"] = content or None
