@@ -25,8 +25,8 @@ layer 0.
 Numerics. The released model rounds the input of every FP8 / MXFP4 linear through FP8, the window keys through FP8 and
 the compressed latents and the indexer's keys and queries through FP4 (dsv41_quant). The blocks do the same by default
 (`quantize=True`); `quantize=False` is the full-precision form. A rank's expert slice and output-projection input must
-be whole blocks of 32 for the rounding to be the released one (refused otherwise), and ranks that share an o_group sum
-their fp32 partial projections before one rounding (they cannot round the partials).
+be whole blocks of 32 for the rounding to be the released one (refused otherwise). Ranks that share an o_group sum their
+fp32 partial projections (one more world sum per layer) before the one rounding.
 
 Tensor parallelism: attention heads, the output projection's groups, the routed experts' and the shared expert's columns
 and the vocabulary rows are split over `tp` ranks; the queries' and compressor's projections, the indexer and the
@@ -166,11 +166,15 @@ class Attention(nn.Module):
                 raise ValueError(f"o_group heads {per_group} do not divide over {self.n_heads} local heads")
             self.n_groups, self.group_heads = 1, self.n_heads
         self.shared_group = self.n_heads < per_group  # ranks share one o_group: each holds a partial group projection
-        if quantize and not self.shared_group and (self.n_groups * v.o_lora_rank) % Q_BLOCK:
+        # the output projection's input is rounded in blocks of 32: this rank's own inputs, or, when ranks share an
+        # o_group, the whole [o_groups * o_lora_rank] vector they all rebuild
+        rounded = v.o_groups * v.o_lora_rank if self.shared_group else self.n_groups * v.o_lora_rank
+        if quantize and rounded % Q_BLOCK:
             raise NotImplementedError(
-                f"tp={tp}: a rank's {self.n_groups * v.o_lora_rank} output-projection inputs are not whole blocks of "
-                f"{Q_BLOCK}; the quantized form needs them (quantize=False otherwise)"
+                f"tp={tp}: {rounded} output-projection inputs are not whole blocks of {Q_BLOCK}; the quantized form "
+                "needs them (quantize=False otherwise)"
             )
+        self.all_reduce = None  # the world sum, set by the Block that holds this (ranks sharing an o_group need it)
         self.g0 = self.h0 // per_group
         self.head_in_group = self.h0 % per_group
         self.attn_sink = nn.Parameter(torch.zeros(self.n_heads))
@@ -329,10 +333,19 @@ def attention(at: Attention, x, step: A.Step, caches: A.Caches, shared: dict):
     wo_a = at.wo_a.weight.view(G, v.o_lora_rank, -1)
     o = torch.einsum("ntgd,grd->ntgr", o.float(), wo_a.float())
     if at.shared_group:
-        # ranks that share an o_group each hold a PARTIAL group projection: rounding it here would round before the
-        # ranks are summed. It goes through wo_b in fp32 (no rounding, no block rounding) and the sublayer sum rounds
-        # once.
-        return F.linear(o.flatten(2), at.wo_b.weight.float())
+        # Ranks that share an o_group each hold a PARTIAL projection of it, which must not be rounded before the ranks
+        # are summed. Without the rounding: through wo_b in fp32 (it is linear), and the sublayer sum rounds once. With
+        # it: each rank puts its partial in its group's slot of a zero [groups, rank] vector, the world sum gives every
+        # rank the whole projection (sum first), it is rounded once and quantized as the released model does, and
+        # only the first rank of each group applies that group's wo_b (so the sublayer sum adds each group once).
+        if not at.quantize:
+            return F.linear(o.flatten(2), at.wo_b.weight.float())
+        full = o.new_zeros(step.n, step.T, v.o_groups, v.o_lora_rank)
+        full[:, :, at.g0] = o[:, :, 0]
+        full = at.all_reduce(full).to(x.dtype)
+        mine = rt(full.flatten(2)).view_as(full)[:, :, at.g0]
+        y = at.wo_b(mine)
+        return y if at.head_in_group == 0 else torch.zeros_like(y)
     return at.wo_b(rt(o.flatten(2).to(x.dtype)))
 
 
@@ -452,6 +465,7 @@ class Block(nn.Module):
             else None
         )
         self.attn = Attention(v, layer, tp, rank, quantize)
+        self.attn.all_reduce = self.all_reduce
         if moe_layout is None and tp > 1:  # each rank holds its columns of the experts, as V41Decoder lays them out
             moe_layout = tp_moe_layout(v, tp, rank)
         self.ffn = MoE(v, *moe_layout, quantize=quantize) if moe_layout is not None else MoE(v, quantize=quantize)

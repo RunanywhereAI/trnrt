@@ -656,3 +656,16 @@ def test_a_rank_with_no_expert_slice_gets_the_empty_layout(ck):
     assert es.w1_scale.shape == (0, W, 1) and es.w2_scale.shape == (0, D, 1)
     busy = ck.experts_fp8(0, C.RankLayout(tp=256, rank=100, experts="slice_major"))
     assert busy.expert_ids.numel() == 1 and busy.w1.dtype == es.w1.dtype and busy.w1_scale.dtype == es.w1_scale.dtype
+
+
+def test_a_valid_shard_is_opened_once_for_many_reads(synth, monkeypatch):
+    """A shard that passed its dtype check is kept: several reads of tensors of one shard open it once."""
+    d, _ = synth
+    opened = []
+    real = C._Shard.__init__
+    monkeypatch.setattr(C._Shard, "__init__", lambda self, path: (opened.append(path.name), real(self, path))[1])
+    with C.V41Checkpoint(d) as ck:
+        ck.get("embed.weight")
+        ck.get("embed.weight")
+        ck.stored("embed.weight")
+        assert opened == [ck.weight_map["embed.weight"]]

@@ -13,8 +13,8 @@ and selects live), fp32, the reference in its exact mode (the decoder does not r
 Tolerance: 1e-4 relative, the largest absolute difference over the largest reference logit. The two agree to about 1e-6 on
 the unmodified decoder. Each mutation below plants one defect this port is likely to contain and must move the logits by
 more than 10 x the tolerance, so a passing run shows the comparison can see it. Measured at this size (relative error): mHC
-unshifted 2e-1 (the random hyper-connection parameters mix streams strongly; at the released near-identity prior the
-cross-stream mixing is far smaller and the same defect is far harder to see), no inverse rotation 1.0, no attention sink
+unshifted 2e-1 (with these random hyper-connection parameters, which mix the streams strongly; no model with the
+released parameters was measured, so how visible the defect is there is not shown here), no inverse rotation 1.0, no attention sink
 0.8, rotary dims split in halves 1.1, routing weights from the biased scores 0.8, a window one position short 0.7, Engram
 dropped at one layer 0.8.
 

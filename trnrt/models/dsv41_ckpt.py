@@ -746,7 +746,7 @@ class V41Checkpoint:
             ]
             if bad:
                 raise ValueError(f"{fname}: {len(bad)} tensors in an unexpected dtype (name, stored, expected): {bad[:3]}")
-            pass  # only a shard that passed: a second read must not skip the check
+            self._shards[fname] = sh  # kept only once it has passed: a later read must not skip the check
         return sh
 
     def raw(self, name: str) -> torch.Tensor:

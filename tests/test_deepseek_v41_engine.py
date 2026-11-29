@@ -44,8 +44,8 @@ def full_precision(request, monkeypatch):
     and batch shapes, whose last-bit differences the released numerics would turn into rounding-boundary flips (a 6 percent
     change of one activation: see test_deepseek_v41_released.py). The released numerics through the engine are the tests
     named `..._released_...`, which compare shapes that agree bit for bit."""
-    if "released" not in request.node.name:
-        monkeypatch.setenv("TRNRT_DSV41_QUANTIZE", "0")  # an environment variable, so the spawned ranks build it too
+    # an environment variable, so the spawned ranks build the same form; pinned both ways, whatever the caller exported
+    monkeypatch.setenv("TRNRT_DSV41_QUANTIZE", "1" if "released" in request.node.name else "0")
 
 
 @pytest.fixture(scope="module")
@@ -614,31 +614,49 @@ def test_a_dead_compressed_write_stays_in_the_null_page_even_at_page_size_one():
         assert (cache[ps:] == 0).all() and cache[:ps].any(), ps
 
 
-def test_a_flush_writes_each_destination_once_and_the_later_value_wins(monkeypatch):
-    """index_copy_ leaves a destination that appears twice in its index undefined: the flush drops a queued row whose
-    destination is written again later, so the later value lands and the index it passes has no duplicates."""
+def staged_caches(target):
     import types
 
     from trnrt.models import dsv41_engine as E
 
-    target = torch.zeros(6, 2)
     m = types.SimpleNamespace(page_size=4)
     step = types.SimpleNamespace(pos=torch.zeros(1, 1, dtype=torch.long), T=1)
     c = E.EngineCaches(m, torch.zeros(1, 1, dtype=torch.long), torch.zeros(1, dtype=torch.long), step, defer=True)
-    c._stage("t", target, torch.tensor([1, 4, 2]), torch.tensor([[1.0, 1], [4, 4], [2, 2]]))
-    c._stage("t", target, torch.tensor([2, 1, 5]), torch.tensor([[20.0, 20], [10, 10], [5, 5]]))
-    c._stage("t", target, torch.tensor([1]), torch.tensor([[11.0, 11]]))  # a third write of destination 1
-    indices, real = [], torch.Tensor.index_copy_
+    dev = target.device
+    c._stage("t", target, torch.tensor([1, 4, 2], device=dev), torch.tensor([[1.0, 1], [4, 4], [2, 2]], device=dev))
+    c._stage("t", target, torch.tensor([2, 1, 5], device=dev), torch.tensor([[20.0, 20], [10, 10], [5, 5]], device=dev))
+    c._stage("t", target, torch.tensor([1], device=dev), torch.tensor([[11.0, 11]], device=dev))  # a third write of 1
+    return c
+
+
+def test_a_flush_gives_every_write_of_a_destination_the_last_value(monkeypatch):
+    """index_copy_ leaves a destination that appears twice in its index undefined: every queued row of a destination written
+    more than once carries the LAST queued value, so whichever lands, the later value does; all rows are kept (static
+    shapes)."""
+    target = torch.zeros(6, 2)
+    c = staged_caches(target)
+    seen, real = [], torch.Tensor.index_copy_
 
     def spy(self, dim, index, source):
-        indices.append(index.clone())
+        seen.append((index.clone(), source.clone()))
         return real(self, dim, index, source)
 
     monkeypatch.setattr(torch.Tensor, "index_copy_", spy)
     c.flush()
-    assert len(indices) == 1 and indices[0].unique().numel() == indices[0].numel() == 4
+    ((index, source),) = seen
+    assert index.tolist() == [1, 4, 2, 2, 1, 5, 1] and not c._pending  # every row kept, in queue order
+    for dest, last in ((1, 11.0), (2, 20.0), (4, 4.0), (5, 5.0)):
+        assert (source[index == dest][:, 0] == last).all(), dest  # every copy of a destination carries its last value
     assert target[:, 0].tolist() == [0.0, 11.0, 20.0, 0.0, 4.0, 5.0]
-    assert not c._pending
+
+
+def test_a_flush_has_static_shapes():
+    """On the meta device (shapes only: a data-dependent shape would raise) and traced by dynamo with fullgraph."""
+    staged_caches(torch.zeros(6, 2, device="meta")).flush()
+    target = torch.zeros(6, 2)
+    c = staged_caches(target)
+    torch.compile(c.flush, backend="eager", fullgraph=True)()
+    assert target[:, 0].tolist() == [0.0, 11.0, 20.0, 0.0, 4.0, 5.0]
 
 
 # ------------------------------------------------------------------------------------- released numerics

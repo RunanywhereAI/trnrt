@@ -20,6 +20,7 @@ below (1e-4 relative, as the other model tests) is a ceiling, not the typical er
 
 from __future__ import annotations
 
+import copy
 import threading
 
 import pytest
@@ -162,29 +163,26 @@ def test_each_rounding_is_needed_to_match(site, monkeypatch):
 
 
 def test_the_compressor_rounds_its_pooled_latent_to_the_activation_dtype_before_the_norm(monkeypatch):
-    """With bfloat16 activations the pooled latent is cast before its norm, as the released compressor does: the cast is
-    applied between the compressor's output and its norm (a spy on the norm sees bfloat16 values)."""
+    """With bfloat16 activations the pooled latent is cast before the compressor's norm, as the released compressor does: the
+    input of THAT norm (not of the layer's other norms) is bfloat16. Run on a copy of the block, so the shared decoder keeps
+    its float32 weights."""
     _, dec, _, _, _ = pair(0)
+    blk = copy.deepcopy(dec.layers[1]).bfloat16()
     seen = []
-    norm = type(dec.layers[1].attn.compressor.norm)
+    norm = blk.attn.compressor.norm  # this instance's forward only
     real = norm.forward
-    monkeypatch.setattr(norm, "forward", lambda self, x: (seen.append(x.dtype), real(self, x))[1])
+    monkeypatch.setattr(norm, "forward", lambda x: (seen.append(x.dtype), real(x))[1])
     step = A.Step(pos=torch.arange(6).unsqueeze(0), live=torch.ones(1, 6, dtype=torch.bool), decode=False)
-    blk = dec.layers[1]
     h = torch.randn(1, 6, 4, 64).bfloat16()
     with torch.no_grad():
-        blk.bfloat16()
-        try:
-            M.attention(
-                blk.attn,
-                blk.attn_norm(h[:, :, 0]),
-                step,
-                dec.caches(1, 64),
-                {"fresh": {}, "index_owner": {1: 1}, "kv_source": {1: 1}},
-            )
-        finally:
-            blk.float()
-    assert torch.bfloat16 in seen
+        M.attention(
+            blk.attn,
+            blk.attn_norm(h[:, :, 0]),
+            step,
+            dec.caches(1, 64),
+            {"fresh": {}, "index_owner": {1: 1}, "kv_source": {1: 1}},
+        )
+    assert seen == [torch.bfloat16]
 
 
 @pytest.mark.parametrize("tp", [2])
@@ -227,3 +225,40 @@ def test_quantized_blocks_that_straddle_ranks_are_refused():
     with pytest.raises(NotImplementedError, match="whole blocks"):
         M.Block(v, 1, 4, 0, all_reduce=lambda x: x)
     M.Block(v, 1, 4, 0, all_reduce=lambda x: x, quantize=False)
+
+
+def test_ranks_that_share_an_output_group_match_in_the_released_numerics():
+    """tp=4 on 4 heads and 2 o_groups: each rank holds ONE head, so two ranks share every output group and hold partial
+    projections. They are summed (fp32) before the one rounding and the activation quantization, and the first rank of each
+    group applies its wo_b: 24 prefill rows and two decode steps equal the released reference's within 1e-4 and in greedy
+    token, which the earlier form (no quantization of the partials) did not at weight seed 0 / token seed 8 (7 of 24 rows
+    differed). moe_inter_dim 128 makes a rank's expert slice a whole block of 32."""
+    tp = 4
+    _, _, _, deq, v = pair(0, moe_inter_dim=128)
+    ref = fresh(0, moe_inter_dim=128)
+    ids = tokens(1, 26, seed=8)
+    hid = EngramHostIds(v, tp, hasher=EngramHasher(v, harness.ENGRAM_TOKEN_MAP, harness.ENGRAM_COMPRESSED_VOCAB))
+    want = [harness.logits(ref, ids[:, :24])] + [harness.logits(ref, ids[:, t : t + 1], t) for t in (24, 25)]
+    world, results, errors = World(tp), [None] * tp, []
+
+    def work(rank):
+        try:
+            dec = M.V41Decoder(v, tp, rank, world.all_reduce(rank))
+            assert dec.layers[1].attn.shared_group and dec.layers[1].attn.quantize
+            dec.load_state_dict(shard(deq, v, tp, rank), strict=True)
+            run = Run(dec.eval(), ids, hid)
+            results[rank] = [run.feed(0, 24), run.feed(24, 25), run.feed(25, 26)]
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(e)
+            world.barrier.abort()
+
+    threads = [threading.Thread(target=work, args=(r,)) for r in range(tp)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    for rank in range(tp):
+        for w, g in zip(want, results[rank], strict=True):
+            assert rel(w, g) < TOL, rank
+            assert torch.equal(w.argmax(-1), g.argmax(-1)), rank
