@@ -78,3 +78,20 @@ def test_mask_indices_lists_the_selected_positions_in_order():
     assert idx.shape == (4, 3, 12)
     assert torch.equal(torch.zeros_like(sel).scatter(-1, idx, True), sel)
     assert bool((idx[..., 1:] > idx[..., :-1]).all())
+
+
+def test_scores_at_the_top_of_the_float_range():
+    """Every selection among the largest finite floats, their neighbours, zeros, tiny values and infinities of both
+    signs (up to 3 of them) equals the stable-sort reference: an endpoint of the search can sit at FLT_MAX with the
+    other at inf, and the mean of the two must not round back onto the lower one."""
+    import itertools
+
+    fm = torch.finfo(torch.float32).max
+    below = torch.nextafter(torch.tensor(fm), torch.tensor(0.0)).item()
+    values = [below, fm, float("inf"), -below, -fm, float("-inf"), 0.0, 1.0, 1e-45]
+    for n in (2, 3):
+        rows = torch.tensor(list(itertools.product(values, repeat=n)))
+        for keep in range(1, n):
+            assert torch.equal(topk.topk_mask(rows, keep), topk.reference_mask(rows, keep)), (n, keep)
+    s = torch.tensor([[below, fm, float("inf")]])
+    assert topk.topk_mask(s, 2).tolist() == [[False, True, True]]

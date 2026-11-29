@@ -67,6 +67,16 @@ class GlmMoeDsaConfig(ModelConfig):
         )
 
 
+# What transformers' GlmMoeDsaConfig (configuration_glm_moe_dsa.py, v5.17.0) takes for a key the config.json omits (an
+# explicit null takes it too); tests/test_glm_moe_dsa_config.py compares each with the class.
+HF_DEFAULTS = dict(routed_scaling_factor=2.5, n_routed_experts=256, num_experts_per_tok=8, moe_intermediate_size=2048,
+                   n_shared_experts=1)
+
+
+def _get(c: dict, key: str):
+    return HF_DEFAULTS[key] if c.get(key) is None else c[key]
+
+
 def indexer_types(c: dict, n: int) -> list[str]:
     """Each layer's indexer type, by GlmMoeDsaConfig.__post_init__'s rule: the explicit indexer_types, else
     index_topk_pattern ("F" / "S" characters or a list), else "full" every index_topk_freq layers from
@@ -95,8 +105,11 @@ def config_from_hf(cls, c: dict, eos_ids: tuple[int, ...] = ()) -> GlmMoeDsaConf
         raise NotImplementedError("indexer_rope_interleave=false (the indexer applies interleaved RoPE)")
     rp = dict(c.get("rope_parameters") or {})
     rp.setdefault("rope_theta", c.get("rope_theta", 10000.0))
-    if rp.get("rope_type", "default") != "default":
-        raise NotImplementedError(f"rope scaling {rp['rope_type']!r} (default RoPE only)")
+    # the legacy rope_scaling field counts too: a config that only has it must not be read as plain RoPE
+    for name, d in (("rope_parameters", rp), ("rope_scaling", dict(c.get("rope_scaling") or {}))):
+        kind = d.get("rope_type", d.get("type", "default"))
+        if kind != "default":
+            raise NotImplementedError(f"rope scaling {kind!r} in {name} (default RoPE only)")
     types = indexer_types(c, n)
     if len(types) != n or any(t not in ("full", "shared") for t in types):
         raise ValueError(f"indexer_types must name each of the {n} layers 'full' or 'shared', got {types}")
@@ -115,7 +128,7 @@ def config_from_hf(cls, c: dict, eos_ids: tuple[int, ...] = ()) -> GlmMoeDsaConf
         m = RopeMLASpec(c["q_lora_rank"], r, dn, dr, dv, scale, d)
         kw, vw = mla_rope.cache_widths(m)
         specs.append(AttnSpec(heads, 1, kw, vw, dr, theta, scale, mla=m))
-    experts = c.get("n_routed_experts") or 0
+    experts = _get(c, "n_routed_experts")
     mlp = c.get("mlp_layer_types")
     if mlp is None:
         dense = min(c.get("first_k_dense_replace", 3), n)
@@ -130,12 +143,12 @@ def config_from_hf(cls, c: dict, eos_ids: tuple[int, ...] = ()) -> GlmMoeDsaConf
         rms_norm_eps=c.get("rms_norm_eps", 1e-5), rope_theta=theta,
         max_position_embeddings=c.get("max_position_embeddings", 202752),
         tie_word_embeddings=bool(c.get("tie_word_embeddings", False)), eos_token_ids=tuple(eos),
-        num_experts=experts, num_experts_per_tok=c.get("num_experts_per_tok", 0) or 0,
-        moe_intermediate_size=c.get("moe_intermediate_size", 0) or 0, norm_topk_prob=c.get("norm_topk_prob", True),
+        num_experts=experts, num_experts_per_tok=_get(c, "num_experts_per_tok"),
+        moe_intermediate_size=_get(c, "moe_intermediate_size"), norm_topk_prob=c.get("norm_topk_prob", True),
         moe_layers=tuple(i for i in range(n) if experts and mlp[i] == "sparse"), attn_layers=tuple(specs),
         router_scoring="sigmoid", router_bias=bool(experts),
-        routed_scaling_factor=float(1.0 if c.get("routed_scaling_factor") is None else c["routed_scaling_factor"]),
-        n_shared_experts=(c.get("n_shared_experts") or 0) if experts else 0, n_group=c.get("n_group") or 1,
+        routed_scaling_factor=float(_get(c, "routed_scaling_factor")),
+        n_shared_experts=_get(c, "n_shared_experts") if experts else 0, n_group=c.get("n_group") or 1,
         topk_group=c.get("topk_group") or 1, indexer_types=tuple(types),
         mtp_index_share=bool(c.get("index_share_for_mtp_iteration", False)), **mtp, **cls._quant(c),
     )
@@ -370,9 +383,19 @@ def _load_experts(layer, ck, pre: str, cfg: GlmMoeDsaConfig, rank: int, tp: int,
     m = pre + "mlp.experts."
     if m + "gate_up_proj" in ck:
         gu, down = ck.get(m + "gate_up_proj"), ck.get(m + "down_proj")
+        sgu = ck.get(m + "gate_up_proj_scale_inv").float() if m + "gate_up_proj_scale_inv" in ck else None
+        sdn = ck.get(m + "down_proj_scale_inv").float() if m + "down_proj_scale_inv" in ck else None
+        if (sgu is None) != (gu.dtype != FP8) or (sdn is None) != (down.dtype != FP8):
+            raise KeyError(f"{m}gate_up_proj / down_proj: FP8 weights need their *_scale_inv tensors, and only they")
         for e in range(E):
-            put(_Slot(layer.w_gu, e), _slot(layer.w_gu_scale, e), torch.cat([gu[e][sl], gu[e][I:][sl]]), None)
-            put(_Slot(layer.w_down, e), _slot(layer.w_down_scale, e), down[e][:, sl], None)
+            if sgu is None:
+                g, gs, u, us, d, ds = gu[e][sl], None, gu[e][I:][sl], None, down[e][:, sl], None
+            else:
+                rows = _fused_row_scales(sgu[e], I, bk or 128)  # [2 I, H / bk]: gate rows, then up rows
+                g, gs, u, us = gu[e][sl], rows[sl], gu[e][I:][sl], rows[I:][sl]
+                d, ds = _shard_cols(down[e], sdn[e].repeat_interleave(bk or 128, dim=0)[: down.shape[1]], sl, bk or 128)
+            put(_Slot(layer.w_gu, e), _slot(layer.w_gu_scale, e), *concat_parts([(g, gs), (u, us)], bk or 128))
+            put(_Slot(layer.w_down, e), _slot(layer.w_down_scale, e), d, ds)
         return
     for e in range(E):
         g, gs = ck.linear(f"{m}{e}.gate_proj", sl, block=bk)
@@ -380,6 +403,29 @@ def _load_experts(layer, ck, pre: str, cfg: GlmMoeDsaConfig, rank: int, tp: int,
         d, ds = ck.linear(f"{m}{e}.down_proj", cols=sl, block=bk)
         put(_Slot(layer.w_gu, e), _slot(layer.w_gu_scale, e), *concat_parts([(g, gs), (u, us)], bk or 128))
         put(_Slot(layer.w_down, e), _slot(layer.w_down_scale, e), d, ds)
+
+
+def _fused_row_scales(s: torch.Tensor, I: int, bk: int) -> torch.Tensor:
+    """Per-row scales [2 I, K / bk] of one expert's fused gate_up weight from its block rows s [sf_out, K / bk]
+    (transformers' gate_up_proj_scale_inv: ceil(2 I / bk) block rows over the 2 I rows, but at least 2, one per half,
+    when 2 I fits in one block)."""
+    if s.shape[0] == -(-2 * I // bk):
+        return s.repeat_interleave(bk, dim=0)[: 2 * I]
+    if s.shape[0] == 2:
+        return torch.cat([s[:1].expand(I, -1), s[1:].expand(I, -1)])
+    raise ValueError(f"gate_up_proj_scale_inv has {s.shape[0]} block rows for 2 x {I} rows in blocks of {bk}")
+
+
+def _shard_cols(w: torch.Tensor, s: torch.Tensor, cols: slice, bk: int):
+    """Columns `cols` of w [N, K] with its per-row scales s [N, ceil(K / bk)] (loader._Checkpoint.linear's cut): the
+    scale columns of the blocks the cut covers, the one scale of a block it lies in, or, across block edges, the
+    dequantized values and no scale."""
+    if cols.start % bk == 0 and (cols.stop % bk == 0 or cols.stop == w.shape[1]):
+        return w[:, cols], s[:, cols.start // bk : -(-cols.stop // bk)]
+    if cols.start // bk == (cols.stop - 1) // bk:
+        b = cols.start // bk
+        return w[:, cols], s[:, b : b + 1]
+    return (w.float() * s.repeat_interleave(bk, dim=1)[:, : w.shape[1]])[:, cols], None
 
 
 def _load_experts_ep(layer, ck, pre: str, cfg: GlmMoeDsaConfig, rank: int, tp: int, dtype, fp8_max: float) -> None:

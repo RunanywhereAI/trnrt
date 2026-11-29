@@ -11,6 +11,7 @@ split over the ranks; the indexer and the latent are replicated."""
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -256,3 +257,111 @@ def test_a_fused_weight_with_one_unquantized_piece_loads(ref_dir, tmp_path):
     ref = GlmMoeDsaForCausalLM.from_pretrained(deq, dtype=torch.float32).eval()
     ids = _ids(14)
     torch.testing.assert_close(_run(_load(fp8), ids), _logits(ref, ids), atol=ATOL, rtol=0)
+
+
+def _fuse_fp8_experts(src: str, dst: str) -> None:
+    """Rewrite the per-expert FP8 tensors of the MoE layers of the checkpoint at src as transformers' fused form:
+    mlp.experts.gate_up_proj [E, 2I, H] (gate rows first) with gate_up_proj_scale_inv [E, 2I / bk, H / bk], and
+    mlp.experts.down_proj [E, H, I] with down_proj_scale_inv [E, H / bk, I / bk]."""
+    import shutil
+
+    w = load_file(os.path.join(src, "model.safetensors"))
+    for i in (2, 3, 4, 5):
+        p = f"model.layers.{i}.mlp.experts."
+        get = lambda e, n, suffix, p=p: w.pop(f"{p}{e}.{n}_proj.{suffix}")  # noqa: E731
+        w[p + "gate_up_proj"] = torch.stack(
+            [torch.cat([get(e, "gate", "weight"), get(e, "up", "weight")]) for e in range(8)]
+        )
+        w[p + "gate_up_proj_scale_inv"] = torch.stack(
+            [torch.cat([get(e, "gate", "weight_scale_inv"), get(e, "up", "weight_scale_inv")]) for e in range(8)]
+        )
+        w[p + "down_proj"] = torch.stack([get(e, "down", "weight") for e in range(8)])
+        w[p + "down_proj_scale_inv"] = torch.stack([get(e, "down", "weight_scale_inv") for e in range(8)])
+    os.makedirs(dst, exist_ok=True)
+    save_file(
+        {k: v.contiguous() for k, v in w.items()}, os.path.join(dst, "model.safetensors"), metadata={"format": "pt"}
+    )
+    shutil.copy(os.path.join(src, "config.json"), os.path.join(dst, "config.json"))
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("keep_fp8", [False, True])
+def test_fused_fp8_experts_load_like_per_expert_ones(ref_dir, tmp_path, tp, keep_fp8):
+    """The fused FP8 form of the experts (what a transformers save writes: *_scale_inv beside the fused weights) gives
+    the logits of the per-expert FP8 checkpoint it was made from: fp32, block 32, tp 1 and 2, every position, 1e-4."""
+    _, path = ref_dir
+    per, fused, deq = str(tmp_path / "per"), str(tmp_path / "fused"), str(tmp_path / "deq")
+    quantize_checkpoint(path, per, deq, 32)
+    _fuse_fp8_experts(per, fused)
+    ids = _ids(15)
+    ranks = Ranks(tp)
+
+    def logits(d):
+        ms = [_load(d, tp_rank=r, tp_size=tp, keep_fp8=keep_fp8) for r in range(tp)]
+        for r, m in enumerate(ms):
+            m._all_reduce = ranks.reducer(r)
+        return ranks.run(lambda r: _run(ms[r], ids))[0]
+
+    want = logits(per)
+    torch.testing.assert_close(logits(fused), want, atol=ATOL, rtol=0)
+    assert (want - _run(_load(path), ids)).abs().max() > 1e-3  # the FP8 values matter: not the originals
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("keep_fp8", [False, True])
+def test_fused_fp8_expert_scales_are_applied_on_every_tp_shard(ref_dir, tmp_path, tp, keep_fp8):
+    """FP8 weights of 1 with distinct scales: the gate rows' scales 0.25 (c + 1) and the up rows' 0.5 (c + 1) for input
+    block c, the down weight's 0.125 (rb + 1) (e + 1) for output row block rb of expert e. Each tp shard's expert
+    tensors, dequantized, hold exactly those values for its rows (gate and up halves) and columns (down)."""
+    from trnrt.models.glm_moe_dsa import dequant_blocks
+
+    _, path = ref_dir
+    w = load_file(os.path.join(path, "model.safetensors"))
+    for i in (2, 3, 4, 5):
+        p = f"model.layers.{i}.mlp.experts."
+        for e in range(8):
+            for n in ("gate", "up", "down"):
+                del w[f"{p}{e}.{n}_proj.weight"]
+        w[p + "gate_up_proj"] = torch.ones(8, 64, 128).to(torch.float8_e4m3fn)
+        gate = 0.25 * (1 + torch.arange(4.0))
+        w[p + "gate_up_proj_scale_inv"] = torch.stack([gate, 2 * gate]).expand(8, 2, 4).contiguous()
+        w[p + "down_proj"] = torch.ones(8, 128, 32).to(torch.float8_e4m3fn)
+        rb = 0.125 * (1 + torch.arange(4.0))
+        w[p + "down_proj_scale_inv"] = (rb.view(1, 4, 1) * (1 + torch.arange(8.0)).view(8, 1, 1)).contiguous()
+    d = tmp_path / "fused_ones"
+    d.mkdir()
+    save_file(w, str(d / "model.safetensors"), metadata={"format": "pt"})
+    c = json.loads((Path(path) / "config.json").read_text())
+    c["quantization_config"] = {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [32, 32]}
+    (d / "config.json").write_text(json.dumps(c))
+    gate_full = (0.25 * (1 + torch.arange(4.0))).repeat_interleave(32).expand(32, 128)  # [I rows, H cols]
+    want_gu = torch.cat([gate_full, 2 * gate_full])  # [2 I, H] for every expert
+    want_dn = (0.125 * (1 + torch.arange(4.0))).repeat_interleave(32).view(128, 1).expand(128, 32)  # [H, I] * (e + 1)
+    for r in range(tp):
+        layer = _load(str(d), tp_rank=r, tp_size=tp, keep_fp8=keep_fp8).layers[2]
+        sl = slice(r * 32 // tp, (r + 1) * 32 // tp)
+        for e in range(8):
+            gu = dequant_blocks(
+                layer.w_gu[e], None if layer.w_gu_scale is None else layer.w_gu_scale[e], torch.float32, 32
+            )
+            dn = dequant_blocks(
+                layer.w_down[e], None if layer.w_down_scale is None else layer.w_down_scale[e], torch.float32, 32
+            )
+            assert torch.equal(gu, torch.cat([want_gu[:32][sl], want_gu[32:][sl]])), (r, e)
+            assert torch.equal(dn, want_dn[:, sl] * (e + 1)), (r, e)
+
+
+def test_fused_expert_scale_rows():
+    from trnrt.models.glm_moe_dsa import _fused_row_scales
+
+    # 2 I = 64 rows in blocks of 32: one block row per half
+    s = torch.tensor([[1.0], [2.0]])
+    assert _fused_row_scales(s, 32, 32).flatten().tolist() == [1.0] * 32 + [2.0] * 32
+    # 2 I = 64 fits one block of 128: transformers keeps two scale rows, one per half
+    assert _fused_row_scales(s, 32, 128).flatten().tolist() == [1.0] * 32 + [2.0] * 32
+    # I = 48 in blocks of 32: three block rows over 96 rows, the middle one straddling gate and up
+    s3 = torch.tensor([[1.0], [2.0], [3.0]])
+    rows = _fused_row_scales(s3, 48, 32).flatten().tolist()
+    assert rows == [1.0] * 32 + [2.0] * 32 + [3.0] * 32 and rows[47:49] == [2.0, 2.0]
+    with pytest.raises(ValueError, match="block rows"):
+        _fused_row_scales(torch.ones(5, 1), 32, 32)

@@ -102,7 +102,85 @@ def test_truncated_keeps_the_indexer_types_in_step():
 
 def test_an_explicit_zero_routed_scaling_factor_is_kept():
     """transformers multiplies every routed weight by routed_scaling_factor, zero included; only an absent or null
-    field takes the default."""
+    field takes transformers' default (2.5)."""
     assert ModelConfig.from_config_dict(dict(_c(), routed_scaling_factor=0.0)).routed_scaling_factor == 0.0
-    assert ModelConfig.from_config_dict(dict(_c(), routed_scaling_factor=None)).routed_scaling_factor == 1.0
+    assert ModelConfig.from_config_dict(dict(_c(), routed_scaling_factor=None)).routed_scaling_factor == 2.5
     assert ModelConfig.from_config_dict(_c()).routed_scaling_factor == 2.5
+
+
+@pytest.mark.parametrize(
+    ("scaling", "match"),
+    [
+        ({"rope_type": "linear", "factor": 2.0}, "'linear' in rope_scaling"),
+        ({"type": "yarn", "factor": 4.0}, "'yarn' in rope_scaling"),
+        ({"rope_type": "dynamic", "factor": 2.0}, "'dynamic' in rope_scaling"),
+    ],
+)
+def test_a_legacy_rope_scaling_field_is_refused_even_without_rope_parameters(scaling, match):
+    c = _c()
+    del c["rope_parameters"]
+    c["rope_theta"] = 10000.0
+    with pytest.raises(NotImplementedError, match=match):
+        ModelConfig.from_config_dict(dict(c, rope_scaling=scaling))
+    for plain in (None, {}, {"rope_type": "default"}, {"type": "default", "factor": 1.0}):
+        assert ModelConfig.from_config_dict(dict(c, rope_scaling=plain)).rope_theta == 10000.0
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "routed_scaling_factor",
+        "n_routed_experts",
+        "num_experts_per_tok",
+        "moe_intermediate_size",
+        "n_shared_experts",
+        "norm_topk_prob",
+        "n_group",
+        "topk_group",
+        "rms_norm_eps",
+        "max_position_embeddings",
+        "index_topk",
+        "index_n_heads",
+        "index_head_dim",
+        "tie_word_embeddings",
+        "first_k_dense_replace",
+    ],
+)
+def test_an_absent_key_takes_the_transformers_default(key):
+    """Remove one key from the released config (and the lists derived from it): the parse reads what transformers'
+    GlmMoeDsaConfig holds for that field."""
+    from transformers import GlmMoeDsaConfig
+
+    c = _c()
+    del c[key]
+    if key == "first_k_dense_replace":
+        del c["mlp_layer_types"]
+    cfg = ModelConfig.from_config_dict(c)
+    want = getattr(GlmMoeDsaConfig(), key)
+    spec = cfg.attn_layers[0].mla.indexer
+    got = {
+        "routed_scaling_factor": cfg.routed_scaling_factor,
+        "n_routed_experts": cfg.num_experts,
+        "num_experts_per_tok": cfg.num_experts_per_tok,
+        "moe_intermediate_size": cfg.moe_intermediate_size,
+        "n_shared_experts": cfg.n_shared_experts,
+        "norm_topk_prob": cfg.norm_topk_prob,
+        "n_group": cfg.n_group,
+        "topk_group": cfg.topk_group,
+        "rms_norm_eps": cfg.rms_norm_eps,
+        "max_position_embeddings": cfg.max_position_embeddings,
+        "index_topk": spec.topk,
+        "index_n_heads": spec.n_heads,
+        "index_head_dim": spec.head_dim,
+        "tie_word_embeddings": cfg.tie_word_embeddings,
+        "first_k_dense_replace": min(cfg.moe_layers),
+    }[key]
+    assert got == want
+
+
+def test_the_defaults_table_is_the_transformers_class():
+    from transformers import GlmMoeDsaConfig
+
+    from trnrt.models.glm_moe_dsa import HF_DEFAULTS
+
+    assert {k: getattr(GlmMoeDsaConfig(), k) for k in HF_DEFAULTS} == HF_DEFAULTS

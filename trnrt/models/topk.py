@@ -54,6 +54,7 @@ def _split(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
         torch.where(tiny + tiny < ys, tiny, ys * 0.5),
     )
     m = torch.minimum(torch.maximum(m, xs), ys)  # the means of subnormals can round outside the ends
+    m = torch.where((m == xs) & (ys > xs), ys, m)  # the mean rounded onto the lower end (e.g. FLT_MAX below an inf end)
     return torch.where(lo == hi, lo, torch.where(pos | neg, torch.where(neg, -m, m), zero))  # collapsed: keep the end
 
 
