@@ -230,6 +230,7 @@ def test_the_router_picks_with_the_bias_and_weights_without_it():
     assert w.shape == idx.shape == (8, 4)
     torch.testing.assert_close(w.sum(-1), torch.full((8,), 1.5), rtol=0, atol=1e-5)
     scores = torch.sqrt(torch.nn.functional.softplus(logits.float()))
+    assert torch.equal(idx, torch.topk(scores + bias, 4, dim=-1).indices)  # the biased scores choose the experts
     want = scores.gather(-1, idx)
     want = want / (want.sum(-1, keepdim=True) + 1e-20) * 1.5
     torch.testing.assert_close(w, want, rtol=0, atol=1e-6)
@@ -314,7 +315,7 @@ def test_a_bfloat16_device_topk_still_picks_the_real_entries():
 
 
 def test_ids_a_device_top_k_returns_out_of_range_are_clamped_into_the_row(monkeypatch):
-    """A device top-k answered 0xFFFFFFFF for every id of a row it could not rank. Whatever the top-k returns, the ids that
+    """A device top-k may answer 0xFFFFFFFF for every id of a row it cannot rank. Whatever the top-k returns, the ids that
     feed a gather or scatter leave `safe_topk` and `route` inside the row: here every id of every row is out of range."""
     real = torch.topk
 
@@ -338,3 +339,13 @@ def test_the_top_k_is_called_in_its_function_form(monkeypatch):
     safe_topk(torch.randn(2, 8), 3)
     D.route(torch.randn(2, 8), torch.zeros(8), 2, True, 1.0, 1.0)
     assert calls == [3, 2]
+
+
+@pytest.mark.parametrize("temp", [0, -1.0, float("inf"), float("nan")])
+def test_a_router_temperature_that_is_not_finite_and_positive_is_refused(hf, temp):
+    c = {**hf, "text_config": {**hf["text_config"], "gate_temp": temp}}
+    with pytest.raises(ValueError, match="gate_temp"):
+        ModelConfig.from_config_dict(c, ())
+    ok = {**hf, "text_config": {**hf["text_config"], "gate_temp": 2.5}}
+    assert ModelConfig.from_config_dict(ok, ()).v41.gate_temp == 2.5
+    assert ModelConfig.from_config_dict(hf, ()).v41.gate_temp == 1.0

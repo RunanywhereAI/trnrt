@@ -290,7 +290,7 @@ def test_an_engram_layer_matches_the_reference(tp, head_dim):
         ours.load_state_dict(sd, strict=True)
         ranks.append(ours)
     rows = sum(r.embed(r.ids_of(ids)) for r in ranks).to(torch.float32)  # the all-reduce, by hand
-    got = ranks[0].apply(h, rows)
+    got = ranks[0].add_lookup(h, rows)
     assert ((want - got).abs().max() / want.abs().max()).item() < 1e-5
     assert (got - h).abs().max() > 1e-3  # the layer does something
 
@@ -311,3 +311,23 @@ def test_one_reduction_serves_every_engram_layer():
         E.lookup_rows(eng[::-1], ids)
     with pytest.raises(ValueError, match="needs all_reduce"):
         E.Engram(v, 1, 2, 0)  # a table split over ranks without a sum
+
+
+def test_an_engram_table_is_loaded_only_if_the_input_precision_is_exact():
+    """A float64 value of 1 + 2^-30 rounds to 1 in e4m3 (and in float32): the load refuses it, in the input's own precision;
+    exactly 1 passes."""
+    emb = E.EngramEmbedding(32, 32)
+    s = torch.zeros(32, 1, dtype=torch.uint8)
+    ok = torch.ones(32, 32, dtype=torch.float64)
+    emb.load_state_dict({"weight": ok, "scale": s})
+    with pytest.raises(ValueError, match="not exactly"):
+        emb.load_state_dict({"weight": ok + 2.0**-30, "scale": s})
+
+
+def test_a_span_of_no_rows_hashes_to_no_rows_of_the_full_width():
+    args = small_args()
+    ids = E.EngramHostIds(args, 2, hasher=hasher(args))
+    width = len(args.engram_layer_ids) * 2 * (args.engram_max_ngram_size - 1) * args.engram_n_heads
+    assert ids.rows([7], 1, 1).shape == (0, width)
+    assert ids.rows_many([]).shape == (0, width)
+    assert ids.rows([7, 8, 9], 0, 3).shape == (3, width)

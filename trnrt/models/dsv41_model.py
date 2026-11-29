@@ -408,6 +408,8 @@ class Block(nn.Module):
             Engram(v, layer, tp, rank, all_reduce=all_reduce) if layer in tuple(v.engram_layer_ids) else None
         )
         self.attn = Attention(v, layer, tp, rank)
+        if moe_layout is None and tp > 1:  # each rank holds its columns of the experts, as V41Decoder lays them out
+            moe_layout = tp_moe_layout(v, tp, rank)
         self.ffn = MoE(v, *moe_layout) if moe_layout is not None else MoE(v)
         self.attn_norm = _Norm(dim, v.norm_eps)
         self.ffn_norm = _Norm(dim, v.norm_eps)
@@ -462,7 +464,7 @@ class Block(nn.Module):
             # BEFORE the first mHC step: the reference adds the n-gram value to the STREAMS, then the attention sublayer
             # collapses them. Applying it after the collapse type-checks and is wrong.
             if engram_rows is not None:
-                h = self.engram.apply(h, engram_rows)
+                h = self.engram.add_lookup(h, engram_rows)
             elif ngram_ids is None:
                 raise ValueError(
                     f"layer {self.layer} has an Engram table and needs ngram_ids; "
@@ -505,16 +507,17 @@ def vocab_logits(
     vocabulary and all-reduced, in fp32 from the head's own dtype (fp32 in the reference) whatever the activations'
     dtype.
 
-    The shard is placed by a one-hot multiply over the shards, not by an index copy into zeros: each column is then its
-    owner's value plus exact zeros, the same values, and the shard is found by comparing `start_t` with `shard * rows`
-    rather than by dividing. A non-finite entry of `y` turns its whole row's contribution NaN (0 * inf in the other
-    shards' columns), a row-local effect since the all-reduce adds rows independently."""
+    The shard is placed by a select over the shards, not by an index copy into zeros: each column is then its owner's
+    value plus exact zeros, and the shard is found by comparing `start_t` with `shard * rows` rather than by dividing.
+    A non-finite logit stays in its own column: the other shards' columns of its row are exact zeros."""
     y = F.linear(x.to(weight.dtype).float(), weight.float())
     if all_reduce is None:
         return y
     n = -(-vocab // rows)  # shards
-    mine = (torch.arange(n, device=y.device) * rows == start_t).to(y.dtype)  # [n] one-hot: this rank's shard
-    full = (y.unsqueeze(-2) * mine.view(n, 1)).reshape(*y.shape[:-1], n * rows)  # [..., n * rows], zeros elsewhere
+    mine = (torch.arange(n, device=y.device) * rows == start_t).view(n, 1)  # [n, 1]: this rank's shard
+    # a select, not a multiply by a 0 / 1 mask: 0 * inf is NaN, and one non-finite local logit would turn the other
+    # ranks' columns of its row to NaN in the sum
+    full = torch.where(mine, y.unsqueeze(-2), torch.zeros_like(y).unsqueeze(-2)).reshape(*y.shape[:-1], n * rows)
     return all_reduce(full)[..., :vocab]
 
 

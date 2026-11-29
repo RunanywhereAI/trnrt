@@ -694,6 +694,17 @@ class _HeaderShard:
         return torch.zeros((), dtype=_ST[m["dtype"]]).expand(tuple(m["shape"]))
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+    """json's object hook that refuses a key named twice in one object (json keeps the last silently): a tensor assigned
+    to two shards of the index."""
+    out: dict = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"the index names {k!r} twice")
+        out[k] = v
+    return out
+
+
 class V41Checkpoint:
     """The checkpoint directory, read lazily. See the module docstring for the interface.
 
@@ -705,7 +716,8 @@ class V41Checkpoint:
         self._header: _HeaderShard | None = None
         self.weight_map: dict[str, str]
         if (self.dir / INDEX_FILE).exists():
-            self.weight_map = json.loads((self.dir / INDEX_FILE).read_text())["weight_map"]
+            index = json.loads((self.dir / INDEX_FILE).read_text(), object_pairs_hook=_no_duplicate_keys)
+            self.weight_map = index["weight_map"]
         else:
             from ..compile.capture import HEADERS  # only a shape directory needs it: no capture import otherwise
 
@@ -724,7 +736,7 @@ class V41Checkpoint:
     def _open(self, fname: str) -> _Shard | _HeaderShard:
         sh = self._shards.get(fname)
         if sh is None:
-            sh = self._shards[fname] = self._header if self._header is not None else _Shard(self.dir / fname)
+            sh = self._header if self._header is not None else _Shard(self.dir / fname)
             bad = [
                 (n, m["dtype"], self.plan.entries[n].stored_dtype)
                 for n, m in sh.meta.items()
@@ -734,6 +746,7 @@ class V41Checkpoint:
             ]
             if bad:
                 raise ValueError(f"{fname}: {len(bad)} tensors in an unexpected dtype (name, stored, expected): {bad[:3]}")
+            pass  # only a shard that passed: a second read must not skip the check
         return sh
 
     def raw(self, name: str) -> torch.Tensor:

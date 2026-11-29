@@ -7,7 +7,9 @@ keeps every routed expert in the OCP Microscaling MXFP4 format (OCP MX v1.0): a 
 has sign c >> 3, exponent (c >> 1) & 3 and mantissa c & 1: the value is m / 2 at exponent 0, else (1 + m / 2) * 2^(e - 1),
 so the magnitudes are {0, 0.5, 1, 1.5, 2, 3, 4, 6}. An e8m0 byte b is 2^(b - 127); 255 is NaN.
 
-Every decoded value is two significant bits times a power of two, so it is exact in bf16 and in fp32.
+Every decoded value is two significant bits times a power of two, so it is exact in bf16 and in fp32 while its exponent
+stays in that format's range: the largest e8m0 byte (254) times 6 overflows fp32, and the readers raise on a non-finite
+result instead of passing it on.
 
 The refit (`refit_fp8`) re-encodes each output row with ONE power-of-two fp32 scale and e4m3 values, the layout the FP8
 expert kernels take. It is exact where the data allows and refuses where it does not, so a lossy conversion is never
@@ -19,8 +21,9 @@ silent:
   bits, in range).
 - The bottom of the range is e4m3's finest step, 2^-9. The smallest nonzero value of a row is m * 2^(E - span - 1)
   for the block exponent `span` binades below the largest, m in {1, 2, 3, 4, 6, 8, 12}; stored it is m * 2^(4 - span),
-  a multiple of 2^-9 exactly when span <= 13. So the refit is exact for every row whose block exponents span at most 13
-  binades, and `refit_fp8` raises above that when a value falls off the grid.
+  a multiple of 2^-9 exactly when span <= 13. So the refit is exact for a row whose block exponents span at most 13
+  binades and whose scale 2^(E - 5) is an fp32 number (a row at the very bottom of the exponent range needs a
+  subnormal one), and `refit_fp8` raises when a value falls off the grid. An all-zero row gets any nonzero scale.
 
 Decode and refit are plain tensor code (a gather from a 16-entry and a 256-entry table): no e8m0 or fp4 dtype is
 traced, and every byte goes through int32 so a device reading uint8 as int8 cannot index below zero.
@@ -39,9 +42,11 @@ E8M0_ONE = 127  # the e8m0 byte of 1.0
 FP8_MAX = 240.0  # largest finite value of the e4m3 variant the engine's FP8 path stores (quant.fit_e4m3_max)
 
 # e2m1 code -> value: bit 3 the sign, bits 2..1 the exponent, bit 0 the mantissa (OCP MX v1.0). Code 8 is -0.0.
-E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
+E2M1 = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=torch.float32
+)
 # e8m0 byte -> 2^(b - 127), 255 NaN. math.ldexp is exact, so the table does not lean on torch's e8m0 conversion.
-E8M0 = torch.tensor([math.ldexp(1.0, b - 127) for b in range(255)] + [math.nan])
+E8M0 = torch.tensor([math.ldexp(1.0, b - 127) for b in range(255)] + [math.nan], dtype=torch.float32)
 
 
 def e8m0_values(scale: torch.Tensor) -> torch.Tensor:
@@ -101,7 +106,8 @@ def refit_fp8(
     Exact for MXFP4 data whenever a channel's block exponents span at most 13 binades (module docstring). With
     |values| <= 192 for e2m1 data, e4m3fn and the engine's e4m3 encode every value identically."""
     w = w.float()
-    amax = w.abs().amax(dim=dim, keepdim=True).clamp_min(2.0**-100)
+    amax = w.abs().amax(dim=dim, keepdim=True)
+    amax = torch.where(amax > 0, amax, torch.full_like(amax, 2.0**-100))  # an all-zero channel: any scale will do
     scale = torch.exp2(torch.ceil(torch.log2(amax / fp8_max)))
     q = (w / scale).to(torch.float8_e4m3fn)
     bad = q.float() * scale != w
@@ -125,12 +131,15 @@ class V41Quant:
 def quant_from_hf(c: dict) -> V41Quant | None:
     """The quantization of a DeepSeek-V4.1 config.json already read (top level, or its `text_config`).
 
-    None when the config has no quantization_config (an unquantized export). Raises NotImplementedError for anything
-    but the released scheme: `quant_method` fp8, 32 x 32 blocks, ue8m0 scales, `expert_dtype` fp4. The shared
-    ModelConfig._quant refuses this scheme (it reads block-scaled FP8 with fp32 scales and no MXFP4), so the family's
-    config parser calls this instead."""
-    q = c.get("quantization_config") or (c.get("text_config") or {}).get("quantization_config")
-    if not q:
+    None when the config declares no quantization_config (an unquantized export); one that is declared but empty is
+    refused like any scheme that is not the released one. Raises NotImplementedError for anything but the released
+    scheme: `quant_method` fp8, 32 x 32 blocks, ue8m0 scales, `expert_dtype` fp4. The shared ModelConfig._quant refuses
+    this scheme (it reads block-scaled FP8 with fp32 scales and no MXFP4), so the family's config parser calls this
+    instead."""
+    q = c.get("quantization_config")
+    if q is None:
+        q = (c.get("text_config") or {}).get("quantization_config")
+    if q is None:
         return None
     if q.get("quant_method") != "fp8":
         raise NotImplementedError(f"quantization {q.get('quant_method')!r}: only DeepSeek's fp8 scheme is read")

@@ -14,8 +14,8 @@ be processed in chunks of any length, and a compressed group may close in a late
 Three things here are easy to get wrong and invisible afterwards:
 
 - The attention output carries the query's rotation, because the cached latent is the value as well as the key, so it
-  is rotated back by the INVERSE rotation (`rope_tail(..., inverse=True)`). Omitting it runs, gives finite logits, and
-  degrades smoothly with context.
+  is rotated back by the INVERSE rotation (`rope_tail(..., inverse=True)`). Omitting it runs and gives finite logits;
+  the tests show it only by comparison with the reference.
 - The index keys come from the compressor's pre-norm latent: `wk(norm(raw))`, with the norm's per-row scale applied
   after the matmul. The same linear map, rounded differently; reading the post-norm latent is a different bug.
 - A compressed group closes on its LAST token. A chunk boundary inside a group means the group closes in the next chunk
@@ -262,6 +262,9 @@ class PagedCaches(Caches):
         need = -(-upto // self.page_size)
         if need <= t.shape[1]:
             return
+        wanted = (need - t.shape[1]) * t.shape[0]
+        if wanted > len(self._free):  # before any page leaves the free list: a refused reserve changes nothing
+            raise ValueError(f"{group}[{key}]: {wanted} pages wanted, {len(self._free)} free")
         extra = torch.tensor(
             [[self._free.pop(0) for _ in range(need - t.shape[1])] for _ in range(t.shape[0])], dtype=torch.long
         )
@@ -276,14 +279,15 @@ class PagedCaches(Caches):
         partial page, which would hand `dst` half of a compressed group that `src` closed with tokens `dst` does not
         have."""
         ps = self.page_size
-        for g, k in list(self._p):
-            n = tokens if g in ("window", "tok_kv", "tok_score") else tokens // ratios[k]
+        counts = {(g, k): tokens if g in ("window", "tok_kv", "tok_score") else tokens // ratios[k] for g, k in self._p}
+        for (g, k), n in counts.items():  # every group is checked before any table changes
             if n % ps:
                 raise ValueError(
                     f"{g}[{k}]: a {tokens}-token prefix is {n} entries, not a multiple of "
                     f"page_size {ps}; pick a prefix length divisible by "
                     f"page_size * ratio ({ps * ratios.get(k, 1)})"
                 )
+        for (g, k), n in counts.items():
             t = self._tab[(g, k)]
             t[dst, : n // ps] = t[src, : n // ps]
 

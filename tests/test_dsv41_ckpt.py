@@ -7,10 +7,9 @@ Fixtures (MIT, THIRD_PARTY_NOTICES.md):
 - `tests/fixtures/deepseek_v41/release_headers.json.gz`: for each of the 96,085 tensors of that revision, `[dtype, shape,
   shard number]`. Derived by reading the header of each of the 48 `model-0000k-of-00048.safetensors` files with an HTTP
   range request (the first 8 bytes give the header's length, the next bytes are its JSON) and keeping each entry's
-  dtype and shape. When it was made, each name's shard number was compared with the revision's
-  `model.safetensors.index.json` (the same 96,085 names, every shard number equal); the index is not in this repository,
-  so the tests below do not repeat that comparison: they check the names, the shard numbers' range and the draft
-  stages' shards. No tensor data is in it.
+  dtype and shape. The names and shard numbers equal the revision's
+  `model.safetensors.index.json`, which is not in this repository: the test below pins the sha256 of the full name ->
+  shard mapping of that index. No tensor data is in it.
 
 What is checked here: the name map covers every tensor of the release (counts by kind; the vision, aligner, image and
 draft-stage tensors are listed as skipped), the synthetic checkpoints of the other test file have exactly the release's
@@ -22,6 +21,7 @@ from __future__ import annotations
 
 import collections
 import gzip
+import hashlib
 import json
 
 import pytest
@@ -97,10 +97,17 @@ def test_geometry_refuses_what_it_does_not_read(config):
 
 
 # ----------------------------------------------------------------------------------- the name map
-def test_headers_name_exactly_the_releases_tensors(headers):
+# sha256 of "<tensor name>\t<shard number>\n" for every tensor of the release's `model.safetensors.index.json`, sorted by
+# name (the shard number being the one in `model-0000k-of-00048.safetensors`)
+INDEX_MAPPING_SHA256 = "4dd9fedee7e62f00d938c5772ec649565d547d3e479c631afb23cba189d9be4f"
+
+
+def test_headers_name_exactly_the_releases_tensors_and_their_shards(headers):
     """96,085 tensors; shard numbers 1 to 48 all occur and the draft stages' tensors (2,401) sit in shards 44 to 46, as the
-    release's index has them. (The shard number of each tensor was compared with that index when the fixture was made;
-    the index is not in the repository, so that comparison is not repeated here.)"""
+    release's index has them. The whole name -> shard mapping of the fixture has the digest of the release's index, so a
+    tensor moved to another shard, or a name changed, fails here."""
+    lines = "".join(f"{n}\t{v[2]}\n" for n, v in sorted(headers.items()))
+    assert hashlib.sha256(lines.encode()).hexdigest() == INDEX_MAPPING_SHA256
     assert len(headers) == 96085
     assert {v[2] for v in headers.values()} == set(range(1, 49))
     assert sum(1 for n in headers if n.startswith("mtp.")) == 2401  # the draft stages, shards 44 to 46

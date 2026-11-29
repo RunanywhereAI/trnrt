@@ -170,7 +170,9 @@ def test_prefill_then_decode_matches_the_reference_at_every_step(prompt):
     for t in range(prompt, 60):
         want = harness.logits(ref, ids[:, t : t + 1], t)
         got = run.feed(t, t + 1)
-        worst = max(worst, rel(want, got))
+        err = rel(want, got)
+        assert err < TOL, f"step {t}: {err}"  # also rejects a NaN, which max() would drop
+        worst = max(worst, err)
         assert want.argmax(-1).item() == got.argmax(-1).item(), f"step {t}"
     assert worst < TOL, worst
 
@@ -387,7 +389,7 @@ def test_engram_defects_are_caught(monkeypatch):
     ids = tokens(1, 32)
     want = harness.logits(ref, ids)
     with monkeypatch.context() as mp:
-        mp.setattr(type(dec.layers[1].engram), "apply", lambda self, h, rows: h)
+        mp.setattr(type(dec.layers[1].engram), "add_lookup", lambda self, h, rows: h)
         assert rel(want, Run(dec, ids, hid).feed(0, 32)) > 10 * TOL
     with monkeypatch.context() as mp:
         real = M.Block.forward
@@ -513,5 +515,60 @@ def test_tensor_parallel_ranks_sum_to_the_reference(tp):
         t.join()
     assert not errors, errors
     for rank in range(tp):
-        for w, g in zip(want, results[rank]):
+        for w, g in zip(want, results[rank], strict=True):
             assert rel(w, g) < TOL, (tp, rank)
+
+
+# ----------------------------------------------------------------------------------- review follow-ups
+def test_a_refused_page_reservation_changes_nothing():
+    """Two requests that need four pages with three free: the reservation is refused before any page leaves the free list,
+    so a later one that fits still succeeds."""
+    c = A.PagedCaches(2, 4, 4, 8, 8, [0], [])  # pages 1 .. 3 free
+    with pytest.raises(ValueError, match="pages wanted"):
+        c.reserve("window", 0, 8)  # two pages for each of two requests
+    assert c._free == [1, 2, 3] and c._tab[("window", 0)].shape == (2, 0)
+    c.reserve("window", 0, 4)  # one page each
+    assert c._free == [3] and c._tab[("window", 0)].tolist() == [[1], [2]]
+
+
+def test_prefix_sharing_checks_every_group_before_it_changes_one():
+    """A 4-token prefix over page size 4 is whole pages for the window and token groups but 2 entries for a ratio-2
+    compressed group: refused, and the destination's tables are as they were. 8 tokens share both."""
+    c = A.PagedCaches(2, 4, 60, 8, 8, [0], [1])
+    c.reserve_all(16)
+    before = {k: t.clone() for k, t in c._tab.items()}
+    with pytest.raises(ValueError, match="not a multiple of page_size"):
+        c.share_prefix(0, 1, 4, {1: 2})
+    assert all(torch.equal(before[k], t) for k, t in c._tab.items())
+    c.share_prefix(0, 1, 8, {1: 2})
+    assert torch.equal(c._tab[("window", 0)][1, :2], c._tab[("window", 0)][0, :2])
+    assert torch.equal(c._tab[("comp", 1)][1, :1], c._tab[("comp", 1)][0, :1])
+
+
+def test_a_standalone_tp_block_holds_its_share_of_the_experts():
+    """Block(tp=2) without a layout cuts the routed and shared experts by columns like V41Decoder does: with the same
+    weights on every rank, a full copy per rank would double the FFN's contribution in the sum."""
+    _, _, v, _ = pair()
+    blk = M.Block(v, 1, 2, 1, all_reduce=lambda x: x)
+    half = v.moe_inter_dim // 2
+    assert blk.ffn.width == half and blk.ffn.shared_cols == (half, 2 * half) and blk.ffn.slot_col0 == (half,) * 8
+    assert M.Block(v, 1).ffn.width == v.moe_inter_dim
+
+
+def test_a_non_finite_local_logit_stays_in_its_own_column():
+    """Rank 1 of 2 with +inf among its logits: the logits of rank 0's columns in the same row stay finite (placed by a select,
+    not a multiply by 0, which is NaN against inf)."""
+    w = torch.zeros(4, 3)
+    w[1, 0] = float("inf")  # logit 1 of this rank's 4 rows is inf for an input with x[0] > 0
+    x = torch.tensor([[1.0, 0.0, 0.0]])
+    out = M.vocab_logits(w, x, torch.tensor(4), 4, 8, lambda t: t)  # this rank holds columns 4 .. 7
+    assert out.shape == (1, 8) and torch.isinf(out[0, 5]) and torch.isfinite(out[0, [0, 1, 2, 3, 4, 6, 7]]).all()
+    assert (out[0, :4] == 0).all()
+
+
+def test_the_decoder_can_be_walked_with_module_apply():
+    """Engram's gate is `add_lookup`, so nn.Module.apply(fn) reaches every module of a decoder with Engram layers."""
+    _, dec, _, _ = pair(engram=True)
+    seen = []
+    dec.apply(lambda m: seen.append(type(m).__name__))
+    assert "Engram" in seen

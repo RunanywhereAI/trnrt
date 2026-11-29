@@ -174,7 +174,9 @@ def test_dtypes_are_the_references(ck):
     ):
         assert ck.get(n).dtype == torch.bfloat16, n
     t = ck.tensors(C.RankLayout.plan(3), 2, dtype=torch.float16)
-    assert all(t[n].dtype == torch.float32 for n in t if n in fp32)
+    fp32_l2 = [n.replace("layers.0.", "layers.2.") for n in fp32 if n.startswith("layers.")]  # the layer read here
+    assert len(fp32_l2) == 10 and len(set(fp32_l2)) == 10
+    assert all(n in t and t[n].dtype == torch.float32 for n in fp32_l2)
     assert t["layers.2.attn.wq_a.weight"].dtype == torch.float16
 
 
@@ -601,8 +603,27 @@ def test_a_stored_dtype_that_is_not_the_rules_raises(synth, tmp_path):
     save_file({name: tensors[name].float()}, str(other))
     (tmp_path / C.INDEX_FILE).unlink()
     (tmp_path / C.INDEX_FILE).write_text(json.dumps({"weight_map": {**index, name: "other.safetensors"}}))
-    with C.V41Checkpoint(tmp_path) as bad, pytest.raises(ValueError, match="unexpected dtype"):
-        bad.get(name)
+    with C.V41Checkpoint(tmp_path) as bad:
+        for _ in range(
+            2
+        ):  # a refused shard is not kept: the second read refuses it again instead of returning the tensor
+            with pytest.raises(ValueError, match="unexpected dtype"):
+                bad.get(name)
+        assert "other.safetensors" not in bad._shards
+
+
+def test_an_index_that_names_a_tensor_twice_is_refused(synth, tmp_path):
+    """json keeps the last of two assignments of one name silently; the reader refuses the index."""
+    d, _ = synth
+    for f in d.glob("*.safetensors"):
+        (tmp_path / f.name).symlink_to(f)
+    (tmp_path / "config.json").write_text((d / "config.json").read_text())
+    text = (d / C.INDEX_FILE).read_text()
+    first = text.index('"weight_map": {') + len('"weight_map": {')
+    name = text[first : text.index(":", first)]
+    (tmp_path / C.INDEX_FILE).write_text(text[:first] + f'{name}: "model-00002-of-00003.safetensors", ' + text[first:])
+    with pytest.raises(ValueError, match=r"names .* twice"):
+        C.V41Checkpoint(tmp_path)
 
 
 def test_rank_nbytes_from_headers_matches_what_is_returned(ck):

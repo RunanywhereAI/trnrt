@@ -199,6 +199,12 @@ def test_quant_from_hf_reads_the_released_scheme():
     assert MX.quant_from_hf(cfg) == want
     assert MX.quant_from_hf({"text_config": {"quantization_config": cfg["quantization_config"]}}) == want
     assert MX.quant_from_hf({"text_config": {}}) is None  # an unquantized export has none
+    assert MX.quant_from_hf({"quantization_config": None}) is None
+    for empty in ({"quantization_config": {}}, {"text_config": {"quantization_config": {}}}):
+        with pytest.raises(
+            NotImplementedError, match="quantization None"
+        ):  # declared, but no scheme: not "unquantized"
+            MX.quant_from_hf(empty)
 
 
 @pytest.mark.parametrize(
@@ -217,3 +223,31 @@ def test_quant_from_hf_refuses_every_other_scheme(change):
     cfg["quantization_config"].update(change)
     with pytest.raises(NotImplementedError):
         MX.quant_from_hf(cfg)
+
+
+def test_refit_of_a_row_at_the_bottom_of_the_scale_range_is_exact():
+    """A row of +1 values under the e8m0 byte 9 is 2^-118 throughout: the scale must follow the row (2^-125, values 128),
+    not a floor for all-zero rows, which would round the values to zero in e4m3 and refuse a valid row. A zero row gets a
+    nonzero scale and zero values."""
+    w = torch.full((2, 32), 2.0**-118)
+    w[1] = 0.0
+    q, s = MX.refit_fp8(w)
+    assert s[0].item() == 2.0**-125 and (q[0].float() == 128).all() and (q.float() * s == w).all()
+    assert s[1].item() > 0 and (q[1].float() == 0).all()
+    tiny = torch.full((1, 32), 2.0**-127)  # a constant row at the bottom of fp32's range: its scale is subnormal
+    q, s = MX.refit_fp8(tiny)
+    assert (q.float() * s == tiny).all()
+
+
+def test_the_decode_tables_do_not_depend_on_the_default_dtype():
+    """Built as float32 whatever torch.set_default_dtype says when the module is imported: in float16 byte 97 (2^-30) would
+    be zero. Checked in a fresh process."""
+    import subprocess
+    import sys
+
+    code = (
+        "import torch; torch.set_default_dtype(torch.float16); "
+        "from trnrt.models import dsv41_mxfp4 as M; "
+        "assert M.E8M0.dtype == M.E2M1.dtype == torch.float32 and M.E8M0[97].item() == 2.0 ** -30"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

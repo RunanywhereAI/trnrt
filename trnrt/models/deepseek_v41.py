@@ -19,8 +19,9 @@ Three choices to know before editing:
 - The mHC "shift". Each sublayer computes `pre`, `post` and `comb` from the streams, but the `pre` it computes is used
   by the NEXT sublayer: attention collapses the streams with the previous sublayer's `pre`, the FFN with this layer's
   attention `pre`, and the first attention with the one-hot [1, 0, ..]. The unshifted form runs, gives finite logits and
-  is wrong, and is nearly invisible at the loose tolerances of low-precision hardware (the released `comb` prior is
-  close to the identity), so `pre_mix` is a required argument everywhere it appears.
+  is wrong. Its effect is small where `comb` is close to the identity, as the released prior is (the tests plant the
+  defect in a random fp32 model, where it is large, and show it by comparison with the reference), so `pre_mix` is a
+  required argument everywhere it appears.
 - `hc_pre_logit` / `hc_pre_from_logit`: the quantity carried from one sublayer to the next is `pre`'s argument before
   its sigmoid, and the consumer applies the sigmoid. The arithmetic is unchanged; it keeps a sigmoid output from being
   what crosses a graph boundary when a model is split into separately compiled graphs.
@@ -30,6 +31,7 @@ Three choices to know before editing:
 from __future__ import annotations
 
 import dataclasses
+import math
 from dataclasses import dataclass, fields
 
 import torch
@@ -250,6 +252,8 @@ def config_from_hf(cls, c: dict, eos_ids: tuple[int, ...]) -> DeepseekV41Config:
         )
 
     ref["gate_temp"] = float(t.get("gate_temp", 1.0))
+    if not (math.isfinite(ref["gate_temp"]) and ref["gate_temp"] > 0):
+        raise ValueError(f"gate_temp={ref['gate_temp']}: the router temperature must be finite and positive")
     ref["norm_topk_prob"] = bool(ref["norm_topk_prob"])
     v41 = V41Spec(**{f.name: ref[f.name] for f in fields(V41Spec)})
 

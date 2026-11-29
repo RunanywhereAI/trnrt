@@ -31,32 +31,33 @@ which nothing real reads); prefill [row, ckpt_row, k]: the chunk's row, and the 
 chunk's first k real rows (the prefix cache's in-chunk checkpoint; k = C and the scratch row mean none). A sequence
 whose first position is 0 needs no zeroed row: every read of state is of a position the sequence itself wrote or is
 masked by position (a ring slot of a negative position, the look-back of Engram before the start of the sequence).
-Padded prefill rows (slot_mapping below page_size) and padded decode rows write no state and no pages.
+Padding never writes a live row's state or a real page: padded prefill rows (slot_mapping below page_size) and padded
+decode rows write only the scratch state row 0 and slots of the null page.
 
 Engram ids are computed in the graph. The runner passes no host ids, so the embedding step also hands the graph the
 compressed id of every input token (`_hidden_in`: three base-256 digits after the embedding, exact in any float dtype),
 and the graph hashes the n-grams ending at each position from those and the history row (`_engram_ids`), with the
-reference's look-back rules (a look-back before the start of the sequence reads the pad id). Device concern: the hash is
-int64 multiply, XOR and modulo on values up to 2^63 and the table split divides by a row count; an accelerator whose
-integer products go through fp32 is not exact there, so the graph of such a device needs these steps on the host or limb
-arithmetic (the ids are equal to the reference's hash on the CPU, tests/test_deepseek_v41_engine.py).
+reference's look-back rules (a look-back before the start of the sequence reads the pad id). Design concern for a device
+(not run on one): the hash is int64 multiply, XOR and modulo on values up to 2^63 and the table split divides by a row
+count, which is not exact on an accelerator whose integer products go through fp32; such a device would need these steps
+on the host or in limb arithmetic. On the CPU the ids equal the reference's hash (tests/test_deepseek_v41_engine.py).
 
 Prefill is ONE graph over all layers. The runner cuts prefill into runs of layers and a layer's attention selects with
 the top-k of the last index layer before it, which a cut in between would have to carry across graphs; `group_fn`
 therefore runs every layer in the run that starts at layer 0 and returns the hidden state unchanged for the others, and
 that first run ends in the final collapse of the streams. `layer_tensors` is empty (the run closes over its modules) and
-`layer_kind` is unique per layer. Device concern: a graph of all layers, and of the attention of a whole chunk against
-every cached entry, is far larger than the layer runs a device compiles; the device path needs the runner to cut at
-index layers, or the selection carried between graphs.
+`layer_kind` is unique per layer. Design concern for a device (not run on one): a graph of all layers, and of the
+attention of a whole chunk against every cached entry, is larger than the layer runs the runner otherwise compiles; a
+device path would want the runner to cut at index layers, or the selection carried between graphs.
 
 Write form. A graph that writes one tensor from several places (a ring per layer, the open groups per source and half,
-a request's row and its checkpoint row) was observed to give wrong results on Trainium2 with the Neuron SDK when its
-reads and writes of that tensor interleave, or when it holds two scatters into it, whatever the form of the scatter.
+a request's row and its checkpoint row) is a pattern to avoid on the device: the design keeps each tensor to one write
+per graph, after its last read (not yet run there; the CPU validates the values, not the device schedule).
 `EngineCaches` therefore has a deferred form: every write of the graph is queued under a string tag and `flush()`,
 called once after the last layer, writes each tensor with ONE flat `index_copy_` of the concatenated rows. It is used
 for a prefill chunk (always: each ring layer, open group and history row is written for the request's row and for the
 checkpoint row) and for decode at B >= 2; decode at B = 1 keeps its in-place writes. Grouping is by tag, never by
-`id(tensor)`: the tracer builds an identity guard for an id() of a tensor, which cannot be built for a device tensor.
+`id(tensor)`: an id() of a tensor in traced code makes the tracer guard on that tensor's identity, which is avoided.
 The values written are the same as in place (the CPU caches are bit-equal, tests/test_deepseek_v41_engine.py). What is
 deferred, and why no read of the graph needs it:
 - the window ring [rows, layers, W, D], and the open groups and the Engram history: a layer reads only its own ring
@@ -65,7 +66,7 @@ deferred, and why no read of the graph needs it:
 - the paged compressed latents and index keys of each key source: a layer that reads them in the graph takes the entries
   produced in this same graph from their in-graph values (`dsv41_attn._substitute`, which overrides exactly the
   entries a source writes), so no read depends on the write having landed; entries the graph does not write are read
-  as they were. Reading them after an in-graph scatter also made the compiler copy the whole cache.
+  as they were, and no graph reads a cache after scattering into it.
 Several padded decode rows share the scratch state row and the null page's slots: the rows they write there are equal
 (or never read), so the order within one `index_copy_` does not matter.
 
@@ -177,10 +178,17 @@ class EngineCaches(A.Caches):
         entry[2].append(vals)
 
     def flush(self) -> None:
-        """The deferred writes, after every read of the graph: ONE flat index_copy_ per tensor (the order of the calls
-        that queued them, so a destination written twice keeps the later value, as it would immediately)."""
+        """The deferred writes, after every read of the graph: ONE flat index_copy_ per tensor, of the rows in the order
+        of the calls that queued them. index_copy_ leaves a destination that appears twice in its index undefined, so a
+        row whose destination is written again later in the flush is dropped first: the later value lands, as it would
+        in place, and the index has no duplicates. (How many rows are kept depends on the data; in practice only
+        scratch destinations, those of padded rows, repeat.)"""
         for target, slots, vals in self._pending.values():
-            target.index_copy_(0, torch.cat(slots), torch.cat(vals))
+            slot, val = torch.cat(slots), torch.cat(vals)
+            order = torch.arange(slot.numel(), device=slot.device)
+            last = torch.full((target.shape[0],), -1, dtype=torch.long, device=slot.device)
+            keep = last.scatter_reduce_(0, slot, order, "amax")[slot] == order  # the last queued row of a destination
+            target.index_copy_(0, slot[keep], val[keep])
         self._pending.clear()
 
     def put_history(self, new: torch.Tensor, new_ckpt: torch.Tensor | None) -> None:
@@ -218,8 +226,9 @@ class EngineCaches(A.Caches):
         ok = live & (idx >= 0) & (idx < self.width(group, key))
         tok = idx.unsqueeze(-1) * r + torch.arange(r, device=idx.device)
         # pieces that are not written go to slots 1 .. page_size - 1 of the null page in turn, never slot 0 (a padded
-        # row reads slot 0)
-        pad = 1 + _imod(torch.arange(n * G * r, device=idx.device).view(n, G, r), max(self.ps - 1, 1))
+        # row reads slot 0); at page_size 1 the null page has only slot 0, and a spill must not land on page 1
+        spill = torch.arange(n * G * r, device=idx.device).view(n, G, r)
+        pad = 1 + _imod(spill, self.ps - 1) if self.ps > 1 else torch.zeros_like(spill)
         slot = torch.where(ok.unsqueeze(-1), self._slot(tok.clamp(min=0)), pad)
         if self.defer:
             self._stage(
@@ -591,10 +600,10 @@ def load(
 ) -> DeepseekV41ForCausalLM:
     """Build the model on the meta device and fill it from the checkpoint at `path` through dsv41_ckpt.V41Checkpoint,
     this rank's part of it (`RankLayout(tp, rank)`: world tensor parallelism, routed experts cut by columns), one module
-    at a time: a module gets host storage, is filled, cast and moved to `device` before the next, so host memory peaks
-    at about one layer. Every parameter must be filled: an unfilled one raises. The FP8 weights are dequantized
-    (exactly) and the routed experts, MXFP4 as released, are refit to FP8 and dequantized, to `dtype`; `keep_fp8` is not
-    used.
+    at a time: a module gets host storage, is filled, cast and moved to `device` before the next, so it stages and fills
+    one layer at a time (peak host memory is not measured). Every parameter must be filled: an unfilled one raises. The
+    FP8 weights are dequantized (exactly) and the routed experts, MXFP4 as released, are refit to FP8 and dequantized,
+    to `dtype`; `keep_fp8` is not used.
 
     With Engram layers the checkpoint directory's tokenizer gives the compressed-token map (dsv41_engram
     `compressed_token_map`), whose size must equal the config's `engram_compressed_vocab_size`."""

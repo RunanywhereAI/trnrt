@@ -13,11 +13,13 @@ What one position contributes at one Engram layer (released numbers in brackets)
   sigmoid(signed sqrt(<stream, q * k * key> / (rms(stream) * rms(key) * sqrt(dim)))), and every stream receives
   gate * value.
 
-The hash runs on the host (`EngramHasher`, `EngramHostIds`) because it needs exact 64-bit multiply, XOR and modulo. The
-model takes its result as `ngram_ids`. There is no reset at end-of-sequence tokens: only the start of the sequence stops
-a look-back (the reference also stops at image tokens, which this text-only model does not have). The hasher is
-stateless: a row needs only the max_ngram_size - 1 tokens before its position, so chunk boundaries and prefix-cache hits
-need no carried state.
+The hash needs exact 64-bit multiply, XOR and modulo, and exists in two forms with the same result. The standalone host
+form (`EngramHasher`, `EngramHostIds`) is stateless: a row needs only the max_ngram_size - 1 tokens before its position,
+so given the token list chunk boundaries and prefix-cache hits need no carried state, and the model takes its result as
+`ngram_ids`. The engine adapter (dsv41_engine) hashes in the graph instead, from the compressed ids of the chunk and of
+a carried history row of the last max_ngram_size - 1 tokens in the request's state. There is no reset at end-of-sequence
+tokens: only the start of the sequence stops a look-back (the reference also stops at image tokens, which this text-only
+model does not have).
 
 A table has about 384M rows, so a row index exceeds 2^24. The host therefore sends, per id, the owning rank (`shard`)
 and the row within that rank (`local`), and the model only compares `shard` with its own rank (a small integer) and
@@ -262,7 +264,8 @@ def split_ids(ids: np.ndarray, per_rank: Sequence[int]) -> np.ndarray:
     per = np.asarray(per_rank, np.int64)[:, None]
     shard = ids // per
     local = ids - shard * per
-    return np.concatenate([shard, local], -1).reshape(*ids.shape[:-2], -1)
+    # the width is given, not inferred: a span of no rows has nothing to infer it from
+    return np.concatenate([shard, local], -1).reshape(*ids.shape[:-2], ids.shape[-2] * 2 * ids.shape[-1])
 
 
 class EngramHostIds:
@@ -417,7 +420,7 @@ class EngramEmbedding(nn.Module):
             if not t.is_floating_point():
                 raise TypeError(f"engram embed.{name}: {t.dtype}, want uint8, {fp8} or exact float values")
             q = t.to(fp8)
-            back, ref = q.float(), t.float()
+            back, ref = q.to(t.dtype), t  # in the input's own precision: a float64 value must not pass as float32
             if not torch.equal(torch.isnan(back), torch.isnan(ref)) or not torch.equal(
                 torch.nan_to_num(back), torch.nan_to_num(ref)
             ):
@@ -453,7 +456,7 @@ class Engram(nn.Module):
 
     One call at the layer:          h = engram(h, ngram_ids)        # h [..., hc, dim]
     or the lookup split from the gate, so that every Engram layer's lookup can share one all-reduce (`lookup_rows`):
-                                    h = engram.apply(h, rows)
+                                    h = engram.add_lookup(h, rows)
     """
 
     def __init__(
@@ -495,12 +498,12 @@ class Engram(nn.Module):
         v = self.embed(self.ids_of(ngram_ids)).to(self.wkv.weight.dtype)
         return self.all_reduce(v) if self.all_reduce is not None else v
 
-    def apply(self, h: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    def add_lookup(self, h: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
         """h [..., hc, dim], rows [..., width] (lookup's output) -> the streams after Engram."""
         return gate_apply(h, rows, self.wkv.weight, self.q_weight, self.k_weight, self.eps)
 
     def forward(self, h: torch.Tensor, ngram_ids: torch.Tensor) -> torch.Tensor:
-        return self.apply(h, self.lookup(ngram_ids))
+        return self.add_lookup(h, self.lookup(ngram_ids))
 
 
 def lookup_rows(
@@ -510,7 +513,7 @@ def lookup_rows(
 ) -> torch.Tensor:
     """Every Engram layer's lookup with ONE all-reduce: [..., sum of widths], layer j's rows at columns
     [j * width, (j + 1) * width) in engram_layer_ids order. Each Engram layer then takes its block:
-    h = engrams[j].apply(h, rows[..., j * w : (j + 1) * w])."""
+    h = engrams[j].add_lookup(h, rows[..., j * w : (j + 1) * w])."""
     if [e.index for e in engrams] != list(range(len(engrams))):
         raise ValueError("pass every Engram layer, in engram_layer_ids order")
     v = torch.cat([e.embed(e.ids_of(ngram_ids)) for e in engrams], -1).to(engrams[0].wkv.weight.dtype)

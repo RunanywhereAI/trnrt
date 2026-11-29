@@ -246,9 +246,11 @@ def test_the_released_decode_reads_stale_index_keys_in_steps_that_leave_a_group_
     score against the keys last published by the ratio-1 layer at the end of the stack. The result is observable without
     any second implementation: a decode step disagrees with the prefill of the same prefix. It matters only once
     selection is live (more reachable entries than index_topk = 8 here: from step 18, whose prefix has 9 ratio-2 entries),
-    and only on the steps that leave a group open. Pinned, every step agrees to 1e-4 (observed 1e-6)."""
+    and only on the steps that leave a group open: step 18 is the first of them with live selection, and it is where the
+    released decode first leaves its prefill (later steps inherit the keys it cached, so they are not asserted one by one).
+    Pinned, every step agrees to 1e-4 (observed 1e-6)."""
     released = decode_vs_prefill(pin=False)
     pinned = decode_vs_prefill(pin=True)
     assert max(released[:2]) < 1e-4  # steps 16 and 17: dense regime, nothing to select
-    assert max(released) > 1e-2, released
+    assert released[2] > 1e-2, released  # step 18: an open group, selection live
     assert max(pinned) < 1e-4, pinned

@@ -172,11 +172,11 @@ def test_chunked_prefill_and_batched_decode_match_the_reference(tiny):
         got = torch.cat([h.prefill(ids[a : a + 7], start=a, seq=s, bucket=8) for a in range(0, len(ids), 7)])
         assert rel(want[s], got) < TOL
     refs = [U.reference(state) for _ in seqs]
-    for r, s in zip(refs, seqs):
+    for r, s in zip(refs, seqs, strict=True):
         RH.logits(r, torch.tensor([s]))
     for step in range(6):
         nxt = [int(w[-1].argmax()) for w in want]
-        want = [RH.logits(r, torch.tensor([[t]]), len(s) + step)[0] for r, s, t in zip(refs, seqs, nxt)]
+        want = [RH.logits(r, torch.tensor([[t]]), len(s) + step)[0] for r, s, t in zip(refs, seqs, nxt, strict=True)]
         got = h.decode(nxt, [len(s) + step for s in seqs])
         for s in range(2):
             assert rel(want[s], got[s]) < TOL and int(want[s][-1].argmax()) == int(got[s].argmax())
@@ -190,7 +190,7 @@ def test_a_padded_chunk_leaves_the_same_state_as_an_unpadded_one(tiny):
     a, b = Harness(load(path), page_size=4, num_pages=64), Harness(load(path), page_size=4, num_pages=64)
     la, lb = a.prefill(ids, bucket=32), b.prefill(ids)
     assert rel(lb, la) < 1e-6
-    for pa, pb in zip(a.conv + a.rec, b.conv + b.rec):
+    for pa, pb in zip(a.conv + a.rec, b.conv + b.rec, strict=True):
         torch.testing.assert_close(pa[1], pb[1], rtol=1e-5, atol=1e-5)  # float noise of 32 rows against 13
     assert not a.conv[0][2].any() and not a.rec[1][2].any()  # an unused row is untouched
 
@@ -249,6 +249,11 @@ def test_a_checkpoint_inside_a_chunk_resumes_exactly_at_any_row(tiny, k):
     h = Harness(load(path), page_size=4, num_pages=64, seqs=2, ckpt_rows=2)
     assert rel(want, h.prefill(ids, seq=0, bucket=24, ckpt=(k, 3))) < TOL
     h.copy_state(3, 2)
+    # the resume must write its own compressed entries: the first prefill left the same values in these slots, so poison
+    # the pages of positions k onward (a group that straddles k keeps its first piece, which the resume rewrites)
+    poison = h._slots(0, torch.arange(k, 24))
+    for layer in h.model.kv_layers():
+        layer.k_cache[poison] = layer.v_cache[poison] = torch.nan
     assert rel(want[k:], h.prefill(ids[k:], start=k, seq=0, row=2, bucket=24)) < TOL
 
 
@@ -378,9 +383,9 @@ def run_both(path, calls):
     models[0].defer_writes, models[1].defer_writes = False, True
     hs = [Harness(m, page_size=4, num_pages=64, seqs=3, ckpt_rows=2) for m in models]
     n = 0
-    for out in zip(*(calls(h) for h in hs)):
+    for out in zip(*(calls(h) for h in hs), strict=True):
         assert torch.equal(out[0], out[1]), f"logits of call {n}"
-        for a, b in zip(snapshot(hs[0]), snapshot(hs[1])):
+        for a, b in zip(snapshot(hs[0]), snapshot(hs[1]), strict=True):
             assert torch.equal(a, b), f"call {n}"
         n += 1
     return n
@@ -465,7 +470,7 @@ def test_engine_greedy_equals_the_reference(tiny):
     assert eng.runner.state is not None and eng.scheduler.cfg.recurrent
     ps = prompts((5, 17, 11), 1)
     sp = SamplingParams(temperature=0.0, max_new_tokens=8, ignore_eos=True)
-    for p, r in zip(ps, eng.generate(ps, sp)):
+    for p, r in zip(ps, eng.generate(ps, sp), strict=True):
         assert r.output_ids == greedy_ref(state, p, 8), len(p)
 
 
@@ -499,7 +504,7 @@ def test_two_requests_decoding_together_equal_each_alone(tiny):
     sp = SamplingParams(temperature=0.0, max_new_tokens=10, ignore_eos=True)
     together = engine(path).generate([a, b], sp)
     alone = [engine(path).generate([p], sp)[0] for p in (a, b)]
-    for t, s, p in zip(together, alone, (a, b)):
+    for t, s, p in zip(together, alone, (a, b), strict=True):
         assert t.output_ids == s.output_ids == greedy_ref(state, p, 10)
 
 
@@ -553,7 +558,7 @@ def test_requests_sharing_a_prefix_in_one_batch(tiny):
     common = prompts((13,), 13)[0]
     ps = [common + t for t in prompts((4, 9, 15), 14)]
     sp = SamplingParams(temperature=0.0, max_new_tokens=6, ignore_eos=True)
-    for p, r in zip(ps, engine(path).generate(ps, sp)):
+    for p, r in zip(ps, engine(path).generate(ps, sp), strict=True):
         assert r.output_ids == greedy_ref(state, p, 6)
 
 
@@ -570,10 +575,56 @@ def test_two_tensor_parallel_ranks_serve_the_same_tokens(tiny):
     eng = engine(path, tp=2)
     try:
         sp = SamplingParams(temperature=0.0, max_new_tokens=8, ignore_eos=True)
-        for r, w in zip(eng.generate(ps, sp), want):
+        for r, w in zip(eng.generate(ps, sp), want[: len(ps)], strict=True):
             assert r.output_ids == w
         eng.generate([base], sp)
         (hit,) = eng.generate([longer], sp)
         assert hit.num_cached_tokens == 20 and hit.output_ids == want[-1]
     finally:
         eng.close()
+
+
+def test_a_dead_compressed_write_stays_in_the_null_page_even_at_page_size_one():
+    """At page size 1 the null page has only slot 0: a dead row's compressed piece goes there, never to page 1's slot."""
+    import types
+
+    from trnrt.models import dsv41_engine as E
+
+    for ps in (1, 4):
+        cache = torch.zeros(8 * ps, 1, 4)
+        layer = types.SimpleNamespace(k_cache=cache, v_cache=cache)
+        m = types.SimpleNamespace(
+            page_size=ps, ratio=lambda _k: 1, source_index=lambda _k: 0, kv_sources_layers=[layer]
+        )
+        step = types.SimpleNamespace(pos=torch.zeros(1, 1, dtype=torch.long), T=1)
+        c = E.EngineCaches(m, torch.arange(1, 5).view(1, 4), torch.zeros(1, dtype=torch.long), step)
+        idx, live = torch.zeros(1, 1, dtype=torch.long), torch.zeros(1, 1, dtype=torch.bool)
+        c.write("comp", 0, idx, torch.ones(1, 1, 4), live)  # dead: lands on the null page
+        assert (cache[ps:] == 0).all() and cache[:ps].any(), ps
+
+
+def test_a_flush_writes_each_destination_once_and_the_later_value_wins(monkeypatch):
+    """index_copy_ leaves a destination that appears twice in its index undefined: the flush drops a queued row whose
+    destination is written again later, so the later value lands and the index it passes has no duplicates."""
+    import types
+
+    from trnrt.models import dsv41_engine as E
+
+    target = torch.zeros(6, 2)
+    m = types.SimpleNamespace(page_size=4)
+    step = types.SimpleNamespace(pos=torch.zeros(1, 1, dtype=torch.long), T=1)
+    c = E.EngineCaches(m, torch.zeros(1, 1, dtype=torch.long), torch.zeros(1, dtype=torch.long), step, defer=True)
+    c._stage("t", target, torch.tensor([1, 4, 2]), torch.tensor([[1.0, 1], [4, 4], [2, 2]]))
+    c._stage("t", target, torch.tensor([2, 1, 5]), torch.tensor([[20.0, 20], [10, 10], [5, 5]]))
+    c._stage("t", target, torch.tensor([1]), torch.tensor([[11.0, 11]]))  # a third write of destination 1
+    indices, real = [], torch.Tensor.index_copy_
+
+    def spy(self, dim, index, source):
+        indices.append(index.clone())
+        return real(self, dim, index, source)
+
+    monkeypatch.setattr(torch.Tensor, "index_copy_", spy)
+    c.flush()
+    assert len(indices) == 1 and indices[0].unique().numel() == indices[0].numel() == 4
+    assert target[:, 0].tolist() == [0.0, 11.0, 20.0, 0.0, 4.0, 5.0]
+    assert not c._pending
