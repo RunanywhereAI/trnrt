@@ -74,8 +74,10 @@ def config_from_hf(cls: type[ModelConfig], c: dict, eos_ids: tuple[int, ...]) ->
     scaling = t.get("rope_scaling") or c.get("rope_scaling")  # the older spelling transformers still reads
     if scaling and (scaling.get("rope_type") or scaling.get("type") or "default") != "default":
         raise NotImplementedError(f"rope_scaling {scaling!r} (only the default rotary embedding is served)")
-    theta = float(rope.get("rope_theta", t.get("rope_theta", 10000.0)))
-    prf = float(rope.get("partial_rotary_factor", t.get("partial_rotary_factor", 0.25)))
+    # rope_parameters first, then the older rope_scaling, then the top level, as transformers reads a config
+    legacy = scaling or {}
+    theta = float(rope.get("rope_theta", legacy.get("rope_theta", t.get("rope_theta", 10000.0))))
+    prf = float(rope.get("partial_rotary_factor", legacy.get("partial_rotary_factor", t.get("partial_rotary_factor", 0.25))))
     n = t["num_hidden_layers"]
     interval = t.get("full_attention_interval", 4)
     types = t.get("layer_types") or ["linear_attention" if (i + 1) % interval else "full_attention" for i in range(n)]

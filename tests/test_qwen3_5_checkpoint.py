@@ -168,3 +168,11 @@ def test_the_prediction_head_is_not_served():
     tiny = ModelConfig.truncated(cfg, 1)
     with pytest.raises(NotImplementedError, match="mtp"), torch.device("meta"):
         Qwen35ForCausalLM(tiny, torch.bfloat16, 128, mtp=True)
+
+
+def test_rope_theta_is_read_from_the_older_rope_scaling_when_rope_parameters_is_absent():
+    """transformers reads rope_theta from rope_parameters, then the older rope_scaling, then the top level."""
+    cfg = ModelConfig.from_config_dict(
+        text(rope_parameters=None, rope_scaling={"rope_type": "default", "rope_theta": 123456})
+    )
+    assert {s.rope_theta for s in cfg.attn_layers if isinstance(s, AttnSpec)} == {123456.0}
