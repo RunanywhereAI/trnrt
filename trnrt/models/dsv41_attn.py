@@ -31,6 +31,7 @@ import math
 import torch
 import torch.nn.functional as F
 
+from . import dsv41_quant as Q
 from .deepseek_v41 import topk_floor
 
 # ------------------------------------------------------------------------------- helpers
@@ -105,7 +106,11 @@ def topk_indices(x: torch.Tensor, k: int) -> torch.Tensor:
 def safe_topk(scores: torch.Tensor, k: int) -> torch.Tensor:
     """`topk_indices` for ids that feed a gather or scatter: NaN and -inf are read at `topk_floor` (finite in bfloat16
     too) BEFORE the top-k, and the ids are clamped into the row AFTER it. Rows with NaN are real (a padded decode row;
-    an unwritten cache row that a query can reach), and an out-of-range id would index past the row."""
+    an unwritten cache row that a query can reach), and an out-of-range id would index past the row.
+
+    Which of several EXACTLY tied scores a top-k keeps is not defined, and here it depends on the row's width (the cache
+    width, where the reference's row holds only the reachable entries): a known difference from the reference that the
+    tests avoid by using enough indexer heads that ties do not occur. A follow-up, not addressed here."""
     safe = torch.where(
         torch.isnan(scores) | torch.isneginf(scores), torch.full_like(scores, topk_floor(scores.dtype)), scores
     )
@@ -433,8 +438,12 @@ def indexer(
     same step, or None when the owner ran in an earlier graph and its keys are in the cache already."""
     n, T = step.n, step.T
     nh, d, rd = p.index_n_heads, p.index_head_dim, p.rope_head_dim
-    q = F.linear(qr.float(), p.ix_wq_b.float()).unflatten(-1, (nh, d))
+    # the released model rounds the input of its quantized linear through FP8 and the rotated queries through FP4
+    qin = Q.fp8_roundtrip(qr) if p.quantize else qr
+    q = F.linear(qin.float(), p.ix_wq_b.float()).unflatten(-1, (nh, d))
     q = rope_tail(q, cos.unsqueeze(2), sin.unsqueeze(2), rd)
+    if p.quantize:
+        q = Q.fp4_roundtrip(q, 32, "e8m0")
     w = F.linear(x.float(), p.ix_weights_proj.float()) * (d**-0.5 * nh**-0.5)
 
     lens = _idiv(step.pos + 1, ratio)  # [n, T] entries each query can reach

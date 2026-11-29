@@ -644,3 +644,15 @@ def test_rank_nbytes_from_headers_matches_what_is_returned(ck):
         er = ck.engram_rows(layer, lay)
         got["engram_table"] = got.get("engram_table", 0) + er.weight.numel() + er.scale.numel()
     assert est == got
+
+
+def test_a_rank_with_no_expert_slice_gets_the_empty_layout(ck):
+    """More ranks than expert slices (64 experts x 3 slices of 64 columns = 192): rank 200 of 256 holds none, and its experts
+    are empty tensors of the usual shapes, not an error."""
+    lay = C.RankLayout(tp=256, rank=200, experts="slice_major")
+    es = ck.experts_fp8(0, lay)
+    D, W = ck.geom.dim, es.width
+    assert es.expert_ids.numel() == 0 and es.w1.shape == (0, W, D) and es.w2.shape == (0, D, W)
+    assert es.w1_scale.shape == (0, W, 1) and es.w2_scale.shape == (0, D, 1)
+    busy = ck.experts_fp8(0, C.RankLayout(tp=256, rank=100, experts="slice_major"))
+    assert busy.expert_ids.numel() == 1 and busy.w1.dtype == es.w1.dtype and busy.w1_scale.dtype == es.w1_scale.dtype

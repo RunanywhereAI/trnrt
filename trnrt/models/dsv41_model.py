@@ -22,6 +22,12 @@ source that owns them.
 The shift of the mHC (see deepseek_v41) is built into `Block.forward`: `pre_z` is required, and is None exactly at
 layer 0.
 
+Numerics. The released model rounds the input of every FP8 / MXFP4 linear through FP8, the window keys through FP8 and
+the compressed latents and the indexer's keys and queries through FP4 (dsv41_quant). The blocks do the same by default
+(`quantize=True`); `quantize=False` is the full-precision form. A rank's expert slice and output-projection input must
+be whole blocks of 32 for the rounding to be the released one (refused otherwise), and ranks that share an o_group sum
+their fp32 partial projections before one rounding (they cannot round the partials).
+
 Tensor parallelism: attention heads, the output projection's groups, the routed experts' and the shared expert's columns
 and the vocabulary rows are split over `tp` ranks; the queries' and compressor's projections, the indexer and the
 Engram `wkv` are replicated. Each sublayer returns this rank's PARTIAL output; `all_reduce` (a sum over the ranks, in
@@ -36,6 +42,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import dsv41_attn as A
+from . import dsv41_quant as Q
 from .deepseek_v41 import (
     V41Spec,
     clamped_swiglu,
@@ -138,9 +145,9 @@ class Attention(nn.Module):
     group and each holds the partial projection of its own heads; `wo_b` is linear, so the sublayer all-reduce sums them
     exactly."""
 
-    def __init__(self, v: V41Spec, layer: int, tp: int = 1, rank: int = 0):
+    def __init__(self, v: V41Spec, layer: int, tp: int = 1, rank: int = 0, quantize: bool = True):
         super().__init__()
-        self.layer, self.v = layer, v
+        self.layer, self.v, self.quantize = layer, v, quantize
         self.ratio = v.ratio(layer)
         self.softmax_scale = v.head_dim**-0.5
         if v.n_heads % tp:
@@ -158,6 +165,12 @@ class Attention(nn.Module):
             if per_group % self.n_heads:
                 raise ValueError(f"o_group heads {per_group} do not divide over {self.n_heads} local heads")
             self.n_groups, self.group_heads = 1, self.n_heads
+        self.shared_group = self.n_heads < per_group  # ranks share one o_group: each holds a partial group projection
+        if quantize and not self.shared_group and (self.n_groups * v.o_lora_rank) % Q_BLOCK:
+            raise NotImplementedError(
+                f"tp={tp}: a rank's {self.n_groups * v.o_lora_rank} output-projection inputs are not whole blocks of "
+                f"{Q_BLOCK}; the quantized form needs them (quantize=False otherwise)"
+            )
         self.g0 = self.h0 // per_group
         self.head_in_group = self.h0 % per_group
         self.attn_sink = nn.Parameter(torch.zeros(self.n_heads))
@@ -196,10 +209,14 @@ class Fresh:
         self.latent, self.index_k, self.gid, self.valid = latent, index_k, gid, valid
 
 
+Q_BLOCK = 32  # the activation rounding's block (dsv41_quant)
+
+
 class _IxParams:
     """The indexer's parameters and static attributes, flattened for `dsv41_attn.indexer`."""
 
-    def __init__(self, v: V41Spec, layer: int, ix: Indexer):
+    def __init__(self, v: V41Spec, layer: int, ix: Indexer, quantize: bool):
+        self.quantize = quantize
         self.index_n_heads, self.index_head_dim = v.index_n_heads, v.index_head_dim
         self.rope_head_dim, self.index_topk = v.rope_head_dim, v.index_topk
         self.ix_wq_b, self.ix_weights_proj = ix.wq_b.weight, ix.weights_proj.weight
@@ -213,10 +230,16 @@ def attention(at: Attention, x, step: A.Step, caches: A.Caches, shared: dict):
     """The whole token mixer, for any layer kind. Returns this rank's PARTIAL output projection."""
     v = at.v
     cos, sin = A.rope_cos_sin(at.freqs, step.pos)
-    qr = at.q_norm(at.wq_a(x))
-    q = at.wq_b(qr).unflatten(-1, (at.n_heads, v.head_dim))
+    # The released model rounds the input of each quantized linear through FP8 (dsv41_quant), and what it caches as keys
+    # through FP8 / FP4; `quantize=False` is the full-precision form.
+    rt = Q.fp8_roundtrip if at.quantize else (lambda t: t)
+    xq = rt(x)
+    qr = at.q_norm(at.wq_a(xq))
+    q = at.wq_b(rt(qr)).unflatten(-1, (at.n_heads, v.head_dim))
     q = A.rope_tail(q, cos.unsqueeze(2), sin.unsqueeze(2), v.rope_head_dim)
-    kv = A.rope_tail(at.kv_norm(at.wkv(x)), cos, sin, v.rope_head_dim)
+    kv = A.rope_tail(at.kv_norm(at.wkv(xq)), cos, sin, v.rope_head_dim)
+    if at.quantize:
+        kv = Q.fp8_roundtrip(kv)  # the window key / value is cached rounded, over the whole head
 
     # --- the window: history from the cache, then this step's own tokens
     W = v.window_size
@@ -244,6 +267,7 @@ def attention(at: Attention, x, step: A.Step, caches: A.Caches, shared: dict):
                 caches,
                 at.layer,
             )
+            raw = raw.to(x.dtype)  # the pooled latent is rounded to the activation dtype before its norm
             latent = at.compressor.norm(raw)
             jpos = gid * at.ratio  # a group is rotated as its FIRST token
             ccos, csin = A.rope_cos_sin(at.freqs, jpos)
@@ -258,6 +282,9 @@ def attention(at: Attention, x, step: A.Step, caches: A.Caches, shared: dict):
                 v.rope_head_dim,
             )
             latent = A.rope_tail(latent, ccos, csin, v.rope_head_dim)
+            if at.quantize:
+                ik = Q.fp4_roundtrip(ik, 32, "e8m0")
+                latent = Q.fp4_roundtrip(latent, 16, "e4m3")
             caches.write("comp", at.layer, gid, latent, valid)
             caches.write("index_k", at.layer, gid, ik, valid)
             shared["fresh"][at.layer] = Fresh(latent, ik, gid, valid)
@@ -267,7 +294,7 @@ def attention(at: Attention, x, step: A.Step, caches: A.Caches, shared: dict):
                 step,
                 x,
                 qr,
-                _IxParams(v, at.layer, at.indexer),
+                _IxParams(v, at.layer, at.indexer, at.quantize),
                 cos,
                 sin,
                 at.ratio,
@@ -301,7 +328,12 @@ def attention(at: Attention, x, step: A.Step, caches: A.Caches, shared: dict):
     o = o.reshape(step.n, step.T, G, -1)
     wo_a = at.wo_a.weight.view(G, v.o_lora_rank, -1)
     o = torch.einsum("ntgd,grd->ntgr", o.float(), wo_a.float())
-    return at.wo_b(o.flatten(2).to(x.dtype))
+    if at.shared_group:
+        # ranks that share an o_group each hold a PARTIAL group projection: rounding it here would round before the
+        # ranks are summed. It goes through wo_b in fp32 (no rounding, no block rounding) and the sublayer sum rounds
+        # once.
+        return F.linear(o.flatten(2), at.wo_b.weight.float())
+    return at.wo_b(rt(o.flatten(2).to(x.dtype)))
 
 
 # --------------------------------------------------------------------------------- MoE
@@ -339,9 +371,10 @@ class MoE(nn.Module):
         slots: list[tuple[int, int]] | None = None,
         width: int | None = None,
         shared: tuple[int, int] | None = None,
+        quantize: bool = True,
     ):
         super().__init__()
-        self.v = v
+        self.v, self.quantize = v, quantize
         self.gate = Gate(v.n_routed_experts, v.dim)
         if slots is None:
             slots, width = [(e, 0) for e in range(v.n_routed_experts)], v.moe_inter_dim
@@ -353,6 +386,11 @@ class MoE(nn.Module):
         s0, s1 = shared or (0, v.moe_inter_dim)
         self.shared_cols = (s0, s1)
         self.shared_experts = Expert(v.dim, s1 - s0)
+        if quantize and ((width or 0) % Q_BLOCK or (s1 - s0) % Q_BLOCK):
+            raise NotImplementedError(
+                f"expert slices of {width} and {s1 - s0} columns are not whole blocks of {Q_BLOCK}: the input of the "
+                "down projection is rounded in blocks (quantize=False otherwise)"
+            )
 
     def reset_buffers(self, device=None) -> None:
         """`slot_expert` [slots], each slot's expert id, as a buffer built on the CPU (a meta build would leave it
@@ -367,16 +405,18 @@ class MoE(nn.Module):
         logits = F.linear(xf.float(), self.gate.weight.float())
         w, idx = route(logits, self.gate.bias, v.n_activated_experts, v.norm_topk_prob, v.route_scale, v.gate_temp)
         y = torch.zeros_like(xf, dtype=torch.float32)
+        rt = Q.fp8_roundtrip if self.quantize else (lambda t: t)  # the input of every expert linear is rounded (FP8)
+        xq = rt(xf)
         for j, ex in enumerate(self.experts):
             # this slot's routing weight per token, 0 where the token is not routed to it
             scale = (w * (idx == self.slot_expert[j])).sum(-1, keepdim=True)
-            h = clamped_swiglu(F.linear(xf, ex.w1.weight).float(), F.linear(xf, ex.w3.weight).float(), v.swiglu_limit)
+            h = clamped_swiglu(F.linear(xq, ex.w1.weight).float(), F.linear(xq, ex.w3.weight).float(), v.swiglu_limit)
             # the weight multiplies BEFORE w2, as the reference's Expert does: the value is the same (w2 is linear), the
             # rounding point is not
-            y = y + F.linear((scale * h).to(x.dtype), ex.w2.weight).float()
+            y = y + F.linear(rt((scale * h).to(x.dtype)), ex.w2.weight).float()
         sh = self.shared_experts
-        h = clamped_swiglu(F.linear(xf, sh.w1.weight).float(), F.linear(xf, sh.w3.weight).float(), v.swiglu_limit)
-        y = y + F.linear(h.to(x.dtype), sh.w2.weight).float()
+        h = clamped_swiglu(F.linear(xq, sh.w1.weight).float(), F.linear(xq, sh.w3.weight).float(), v.swiglu_limit)
+        y = y + F.linear(rt(h.to(x.dtype)), sh.w2.weight).float()
         return y.reshape(x.shape)  # fp32, this rank's partial sum
 
 
@@ -395,7 +435,9 @@ class Block(nn.Module):
         rank: int = 0,
         all_reduce=None,
         moe_layout: tuple[list[tuple[int, int]], int, tuple[int, int]] | None = None,
+        quantize: bool = True,
     ):
+        """quantize: the released numerics (activation roundings, dsv41_quant); False: full precision."""
         super().__init__()
         from .dsv41_engram import Engram
 
@@ -405,12 +447,14 @@ class Block(nn.Module):
             raise ValueError(f"tp={tp}: a block's sublayer outputs are partial sums and need all_reduce")
         self.all_reduce = all_reduce if tp > 1 else None
         self.engram = (
-            Engram(v, layer, tp, rank, all_reduce=all_reduce) if layer in tuple(v.engram_layer_ids) else None
+            Engram(v, layer, tp, rank, all_reduce=all_reduce, quantize=quantize)
+            if layer in tuple(v.engram_layer_ids)
+            else None
         )
-        self.attn = Attention(v, layer, tp, rank)
+        self.attn = Attention(v, layer, tp, rank, quantize)
         if moe_layout is None and tp > 1:  # each rank holds its columns of the experts, as V41Decoder lays them out
             moe_layout = tp_moe_layout(v, tp, rank)
-        self.ffn = MoE(v, *moe_layout) if moe_layout is not None else MoE(v)
+        self.ffn = MoE(v, *moe_layout, quantize=quantize) if moe_layout is not None else MoE(v, quantize=quantize)
         self.attn_norm = _Norm(dim, v.norm_eps)
         self.ffn_norm = _Norm(dim, v.norm_eps)
         mix = (2 + hc) * hc
@@ -531,10 +575,12 @@ class V41Decoder(nn.Module):
         rank: int = 0,
         all_reduce=None,
         moe_layout: tuple[list[tuple[int, int]], int, tuple[int, int]] | None = None,
+        quantize: bool = True,
     ):
         """tp / rank: the world. all_reduce: the world sum, required at tp > 1. moe_layout: `(slots, width, shared)` of
         `MoE`, how this rank holds the experts; by default (tp > 1) every expert's columns [rank * I / tp, (rank + 1) *
-        I / tp) and the shared expert's the same."""
+        I / tp) and the shared expert's the same. quantize: the released model's numerics, the activation roundings of
+        dsv41_quant (the default); False computes in full precision."""
         super().__init__()
         if tp > 1 and all_reduce is None:
             raise ValueError(f"tp={tp}: the decoder needs the world all_reduce (sublayer outputs are partial sums)")
@@ -549,7 +595,7 @@ class V41Decoder(nn.Module):
         self.embed = nn.Embedding(self.vocab_rows, v.dim)
         if moe_layout is None and tp > 1:
             moe_layout = tp_moe_layout(v, tp, rank)
-        self.layers = nn.ModuleList([Block(v, i, tp, rank, all_reduce, moe_layout) for i in range(n)])
+        self.layers = nn.ModuleList([Block(v, i, tp, rank, all_reduce, moe_layout, quantize) for i in range(n)])
         self.engram_layers = tuple(i for i in range(n) if self.layers[i].engram is not None)
         self.norm = _Norm(v.dim, v.norm_eps)
         self.head = _lin(v.dim, self.vocab_rows)
@@ -573,9 +619,7 @@ class V41Decoder(nn.Module):
 
     def caches(self, n: int, max_seq: int) -> A.FlatCaches:
         """Flat caches, one row per position, for n requests."""
-        return A.FlatCaches(
-            n, max_seq, self.v.head_dim, self.v.index_head_dim, range(self.v.n_layers), self.kv_sources
-        )
+        return A.FlatCaches(n, max_seq, self.v.head_dim, self.v.index_head_dim, range(self.v.n_layers), self.kv_sources)
 
     def paged_caches(self, n: int, page_size: int, num_pages: int, reserve: int | None = None) -> A.PagedCaches:
         """Paged caches for n requests. `reserve` pre-allocates pages for positions [0, reserve) in every group, as a

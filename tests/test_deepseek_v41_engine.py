@@ -37,6 +37,17 @@ def no_grad():
         yield
 
 
+@pytest.fixture(autouse=True)
+def full_precision(request, monkeypatch):
+    """The adapter's cache contract and engine behaviour are compared with the reference in FULL precision (the adapter built
+    with `quantize=False`, the reference in its exact mode), because they run the same model through different chunkings
+    and batch shapes, whose last-bit differences the released numerics would turn into rounding-boundary flips (a 6 percent
+    change of one activation: see test_deepseek_v41_released.py). The released numerics through the engine are the tests
+    named `..._released_...`, which compare shapes that agree bit for bit."""
+    if "released" not in request.node.name:
+        monkeypatch.setenv("TRNRT_DSV41_QUANTIZE", "0")  # an environment variable, so the spawned ranks build it too
+
+
 @pytest.fixture(scope="module")
 def tiny(tmp_path_factory):
     path = tmp_path_factory.mktemp("dsv41_engine")
@@ -628,3 +639,42 @@ def test_a_flush_writes_each_destination_once_and_the_later_value_wins(monkeypat
     assert len(indices) == 1 and indices[0].unique().numel() == indices[0].numel() == 4
     assert target[:, 0].tolist() == [0.0, 11.0, 20.0, 0.0, 4.0, 5.0]
     assert not c._pending
+
+
+# ------------------------------------------------------------------------------------- released numerics
+def released_reference(path):
+    """The vendored reference with the released numerics, holding the checkpoint's own quantized tensors (read from the files
+    by the test helper, not by the reader under test)."""
+    return U.released_reference(U.raw_state(path))
+
+
+def test_the_released_numerics_through_the_harness_equal_the_released_reference(tiny):
+    """The adapter's default (released) numerics, a whole prompt in one chunk then decode steps (the shapes of the reference's
+    own calls, so the arithmetic agrees bit for bit): the logits of every position equal the reference's with its quantized
+    linears and cached roundings on, within 1e-4 (measured: equal), and the window rings the pools hold are the reference's
+    rounded keys."""
+    path, _, _ = tiny
+    ref = released_reference(path)
+    ids = prompts((26,), 41)[0]
+    want = RH.logits(ref, torch.tensor([ids]))[0]
+    h = Harness(load(path), page_size=4, num_pages=64, seqs=1)
+    assert rel(want, h.prefill(ids, seq=0)) < TOL
+    for step in range(6):
+        t, pos = (ids[-1] * 5 + step) % 512, 26 + step
+        ids.append(t)
+        got = h.decode([t], [pos])
+        assert rel(RH.logits(ref, torch.tensor([[t]]), pos)[0], got) < TOL, pos
+    for i, layer in enumerate(ref.layers):
+        assert rel(layer.attn.window_kv_cache[0], h.conv[0][1][i]) < 1e-5, f"ring of layer {i}"
+
+
+def test_engine_greedy_in_the_released_numerics_equals_the_released_reference(tiny):
+    """Requests alone, each prompt in one prefill chunk (max_prefill_tokens 64): the engine's tokens equal greedy on the
+    reference with the released numerics, token for token."""
+    path, _, _ = tiny
+    for n in (5, 13, 22):
+        (p,) = prompts((n,), 50 + n)
+        (r,) = engine(path, max_prefill_tokens=64).generate(
+            [p], SamplingParams(temperature=0.0, max_new_tokens=8, ignore_eos=True)
+        )
+        assert r.output_ids == U.greedy(released_reference(path), p, 8), n

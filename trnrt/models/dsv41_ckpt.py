@@ -867,7 +867,15 @@ class V41Checkpoint:
                 q, s = refit_fp8(torch.stack(vals[w]), -1, fp8_max, f"{p}*.{w} slots {j0}+")
                 parts[w].append(q)
                 parts[w + "_scale"].append(s)
-        cat = {k: torch.cat(v) for k, v in parts.items()}
+        if ids:
+            cat = {k: torch.cat(v) for k, v in parts.items()}
+        else:  # a rank with no slice of any expert (more ranks than slices): the empty layout of the same shapes
+            D = self.geom.dim
+            shape = {"w1": (width, D), "w3": (width, D), "w2": (D, width)}
+            cat = {}
+            for w, (r, k) in shape.items():
+                cat[w] = torch.zeros(0, r, k, dtype=torch.float8_e4m3fn)
+                cat[w + "_scale"] = torch.zeros(0, r, 1, dtype=torch.float32)
         return ExpertShard(
             layer,
             expert_ids=torch.tensor(ids, dtype=torch.int64),

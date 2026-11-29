@@ -47,7 +47,7 @@ SMALL = {
     "expert_dtype": None,
     "vocab_size": 512,
     "dim": 64,
-    "moe_inter_dim": 32,
+    "moe_inter_dim": 64,  # whole blocks of 32 per rank at tp 2
     "n_layers": 6,
     "n_mtp_layers": 0,
     "n_heads": 4,
@@ -64,7 +64,7 @@ SMALL = {
     "rope_head_dim": 32,
     "norm_eps": 1e-20,
     "o_groups": 2,
-    "o_lora_rank": 16,
+    "o_lora_rank": 32,  # likewise for the output projection's input
     "window_size": 16,
     # layer kinds: 0 window only; 1 owns ratio-2 keys and an indexer; 2 reads them; 3 owns ratio-1 keys and an
     # indexer and is the candidate source; 4 reads them; 5 has its own indexer over layer 3's keys (second level)

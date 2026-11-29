@@ -76,6 +76,8 @@ attention)."""
 
 from __future__ import annotations
 
+import os
+
 import torch
 from torch import nn
 
@@ -90,6 +92,11 @@ DIGITS = 3  # base-256 digits of a compressed token id carried beside the embedd
 
 def _imod(x: torch.Tensor, d: int) -> torch.Tensor:
     return torch.fmod(x, d)
+
+
+def _quantize_default() -> bool:
+    """The released numerics unless TRNRT_DSV41_QUANTIZE is 0 / false / off."""
+    return os.environ.get("TRNRT_DSV41_QUANTIZE", "1").strip().lower() not in ("0", "false", "off")
 
 
 class _KvSource:
@@ -291,11 +298,15 @@ class EngineCaches(A.Caches):
 
 class DeepseekV41ForCausalLM(PlainDecoder):
     """The engine's model for `DeepseekV41ForCausalLM` (models/families.py): PlainDecoder's embedding, final norm, head
-    and
-    sampler around dsv41_model's blocks, which hold the layers' weights under the reference's names. The residual of a
-    token is the model's hc_mult streams: `_run_layers` expands the embedding to them, runs every block, and collapses
-    the streams with the last FFN's `pre` (so the hidden state the base class's final norm and head see is [rows,
-    dim])."""
+    and sampler around dsv41_model's blocks, which hold the layers' weights under the reference's names. The residual of
+    a token is the model's hc_mult streams: `_run_layers` expands the embedding to them, runs every block, and collapses
+    the streams with the last FFN's `pre` (so the hidden state the base class's final norm and head see is [rows, dim]).
+
+    `quantize`: the released model's numerics, the activation roundings of dsv41_quant (the default); the environment
+    variable TRNRT_DSV41_QUANTIZE=0 (read when a model is built, so by every tensor-parallel rank) builds the
+    full-precision form instead, and the class attribute, when set to True or False, overrides the variable."""
+
+    quantize: bool | None = None
 
     def __init__(
         self,
@@ -345,6 +356,7 @@ class DeepseekV41ForCausalLM(PlainDecoder):
         )
         self.ring = self.open_group = self.hist = None
         self.defer_writes: bool | None = None  # None: the rule of `_run_layers`; True / False force a form (tests)
+        self.quantize = _quantize_default() if type(self).quantize is None else type(self).quantize
         super().__init__(
             cfg,
             dtype,
@@ -366,7 +378,9 @@ class DeepseekV41ForCausalLM(PlainDecoder):
     # -- the layers ---------------------------------------------------------------------------------
     def build_layer(self, i: int) -> nn.Module:
         layout = tp_moe_layout(self.v, self.tp_size, self.tp_rank) if self.tp_size > 1 else None
-        blk = Block(self.v, i, self.tp_size, self.tp_rank, self._all_reduce if self.tp_size > 1 else None, layout)
+        blk = Block(
+            self.v, i, self.tp_size, self.tp_rank, self._all_reduce if self.tp_size > 1 else None, layout, self.quantize
+        )
         blk.spec = self.cfg.attn_layers[i]
         blk.moe = False  # every layer is one run of the runner's plan (see the module docstring on group_fn)
         return blk

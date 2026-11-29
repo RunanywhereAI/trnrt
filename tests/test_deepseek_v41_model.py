@@ -1,5 +1,8 @@
 """The DeepSeek-V4.1-Flash decoder (trnrt/models/dsv41_model.py) against DeepSeek's released model code, on the CPU.
 
+These are the full-precision numerics (the decoder with `quantize=False`) against the reference's exact mode, which does not
+round its caches and runs unquantized linears; the released numerics are in test_deepseek_v41_released.py.
+
 The reference is the vendored model.py / engram.py run through tests/reference/deepseek_v41/harness.py. Both sides compute
 from the same weights: the reference's state dict is loaded into the decoder with `strict=True`, so a parameter one side
 has and the other does not fails before any number is compared, and a disagreement afterwards is a disagreement about the
@@ -55,7 +58,7 @@ def pair(**kw):
         engram = bool(kw.get("engram"))
         ref, args = harness.build(0, **kw)
         v = spec_from_args(args)
-        dec = M.V41Decoder(v)
+        dec = M.V41Decoder(v, quantize=False)
         dec.load_state_dict(ref.state_dict(), strict=True)
         hid = (
             EngramHostIds(v, 1, hasher=EngramHasher(v, harness.ENGRAM_TOKEN_MAP, harness.ENGRAM_COMPRESSED_VOCAB))
@@ -413,7 +416,7 @@ def test_gate_temp_divides_the_router_logits(temp):
     """gate_temp is absent from the released config.json, so the released model never exercises it; the reference's
     default of 1.0 would hide a missing division. Built with other values on both sides: 1e-4."""
     ref, args = harness.build(0, gate_temp=temp)
-    dec = M.V41Decoder(spec_from_args(args))
+    dec = M.V41Decoder(spec_from_args(args), quantize=False)
     dec.load_state_dict(ref.state_dict(), strict=True)
     ids = tokens(1, 24)
     assert rel(harness.logits(ref, ids), Run(dec, ids).feed(0, 24)) < TOL
@@ -425,7 +428,7 @@ def test_swiglu_limit_zero_means_no_clamp(limit):
     zero every positive gate. At 0.5 the clamp is active on the small model's activations. Tolerance 1e-4 relative; the
     weights keep the experts' activations below the larger limits, where the two agree trivially."""
     ref, args = harness.build(0, swiglu_limit=limit)
-    dec = M.V41Decoder(spec_from_args(args))
+    dec = M.V41Decoder(spec_from_args(args), quantize=False)
     dec.load_state_dict(ref.state_dict(), strict=True)
     ids = tokens(1, 24)
     assert rel(harness.logits(ref, ids), Run(dec, ids).feed(0, 24)) < TOL
@@ -500,7 +503,7 @@ def test_tensor_parallel_ranks_sum_to_the_reference(tp):
 
     def work(rank):
         try:
-            dec = M.V41Decoder(v, tp, rank, world.all_reduce(rank))
+            dec = M.V41Decoder(v, tp, rank, world.all_reduce(rank), quantize=False)
             dec.load_state_dict(shard(sd, v, tp, rank), strict=True)
             run = Run(dec.eval(), ids, hid)
             results[rank] = [run.feed(0, 24), run.feed(24, 25), run.feed(25, 26)]

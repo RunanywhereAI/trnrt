@@ -67,6 +67,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .dsv41_quant import fp8_roundtrip
+
 SCALE_BLOCK = 32  # one e8m0 scale per 32 table values (the reference's fp8_block_size)
 GATE_FLOOR = 1e-6  # |dot| is clamped to this before the sqrt (the reference's clamp_value)
 
@@ -362,12 +364,21 @@ def engram_gate(h: torch.Tensor, key: torch.Tensor, qk: torch.Tensor, eps: float
 
 
 def gate_apply(
-    h: torch.Tensor, emb: torch.Tensor, wkv: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor, eps: float
+    h: torch.Tensor,
+    emb: torch.Tensor,
+    wkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    eps: float,
+    quantize: bool = False,
 ) -> torch.Tensor:
     """The streams after Engram: h [..., hc, dim] -> h + gate * value, in h's dtype. emb [..., cols * D]: the
     all-reduced lookup; wkv [(hc + 1) * dim, cols * D]."""
     hc, dim = h.shape[-2:]
-    kv = F.linear(emb.to(wkv.dtype), wkv)
+    emb = emb.to(wkv.dtype)
+    if quantize:  # the input of the FP8 `wkv` is rounded through FP8 in blocks of 32 (dsv41_quant)
+        emb = fp8_roundtrip(emb)
+    kv = F.linear(emb, wkv)
     key, value = kv.split([hc * dim, dim], dim=-1)
     key = key.float().unflatten(-1, (hc, dim))
     hf = h.float()
@@ -452,7 +463,8 @@ class Engram(nn.Module):
 
     spec: V41Spec (or the reference's ModelArgs): dim, hc_mult, norm_eps, engram_*. all_reduce: a sum over the
     tensor-parallel group, required at tp > 1 (without it each rank keeps 1 / tp of the rows, which only looks like a
-    smaller contribution).
+    smaller contribution). quantize: round the lookup through FP8 before `wkv`, as the released model does (default);
+    False for full precision.
 
     One call at the layer:          h = engram(h, ngram_ids)        # h [..., hc, dim]
     or the lookup split from the gate, so that every Engram layer's lookup can share one all-reduce (`lookup_rows`):
@@ -466,8 +478,10 @@ class Engram(nn.Module):
         tp: int = 1,
         rank: int = 0,
         all_reduce: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        quantize: bool = True,
     ):
         super().__init__()
+        self.quantize = quantize
         layers = tuple(spec.engram_layer_ids)
         if layer_id not in layers:
             raise ValueError(f"layer {layer_id} is not an Engram layer {layers}")
@@ -500,7 +514,7 @@ class Engram(nn.Module):
 
     def add_lookup(self, h: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
         """h [..., hc, dim], rows [..., width] (lookup's output) -> the streams after Engram."""
-        return gate_apply(h, rows, self.wkv.weight, self.q_weight, self.k_weight, self.eps)
+        return gate_apply(h, rows, self.wkv.weight, self.q_weight, self.k_weight, self.eps, self.quantize)
 
     def forward(self, h: torch.Tensor, ngram_ids: torch.Tensor) -> torch.Tensor:
         return self.add_lookup(h, self.lookup(ngram_ids))

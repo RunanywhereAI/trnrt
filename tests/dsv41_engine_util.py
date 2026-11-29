@@ -177,3 +177,67 @@ def greedy(ref, prompt: list[int], n: int) -> list[int]:
     for t in range(len(prompt), len(prompt) + n - 1):
         out.append(int(harness.logits(ref, torch.tensor([[out[-1]]]), t)[0, -1].argmax()))
     return out
+
+
+# ------------------------------------------------------------------------------- the released numerics
+def quantized_names(qref_sd: dict) -> set[str]:
+    """The `.weight` names a reference built with fp8 / fp4 storage holds quantized (the Engram tables always are, and
+    are not quantized here: they are drawn as raw bytes)."""
+    return {
+        k
+        for k, t in qref_sd.items()
+        if k.endswith(".weight")
+        and ".engram.embed." not in k
+        and t.dtype in (torch.float8_e4m3fn, torch.float4_e2m1fn_x2)
+    }
+
+
+def released_reference(state: dict, args=None, seed: int = 0, **overrides):
+    """The vendored reference with the RELEASED numerics (its quantized linears and cached roundings on) holding
+    `state`, a full state dict of the quantized form: fp8 / fp4 weights with their `.scale` tensors, as the files hold
+    them. Weights not in the reference (vision, draft head, image bias) are ignored."""
+    config = {} if args is None else dataclasses.asdict(args)
+    kw = {**config, **overrides, "dtype": "fp8", "expert_dtype": "fp4"}
+    ref, _ = harness.build(seed, exact=False, engram=True, **kw)
+    own = ref.state_dict()
+    ref.load_state_dict({k: v for k, v in state.items() if k in own}, strict=True)
+    return ref
+
+
+def released_pair(seed: int = 0, **overrides):
+    """(released reference, dequantized state dict for the decoder, ModelArgs): random weights quantized as the release
+    stores them (FP8 32 x 32 blocks, MXFP4 experts), the reference holding the quantized tensors and the decoder the
+    values they stand for."""
+    base, args = harness.build(seed, engram=True, **overrides)
+    sd = base.state_dict()
+    qref, _ = harness.build(seed, exact=False, engram=True, dtype="fp8", expert_dtype="fp4", **overrides)
+    raw, deq = {}, {}
+    for name, t in qref.state_dict().items():
+        if name.endswith(".scale") and name[:-6] + ".weight" in qref.state_dict() and ".engram.embed." not in name:
+            continue
+        if name in quantized_names(qref.state_dict()):
+            fp4 = t.dtype == torch.float4_e2m1fn_x2
+            q, s = quantize_fp4(sd[name]) if fp4 else quantize_fp8(sd[name])
+            raw[name], raw[name[:-7] + ".scale"] = (q.view(torch.float4_e2m1fn_x2) if fp4 else q), s
+            deq[name] = dequant_fp4(q, s) if fp4 else dequant_fp8(q, s)
+        else:
+            raw[name] = sd.get(name, t)
+            deq[name] = (
+                sd[name].float() if sd[name].is_floating_point() and sd[name].dtype != torch.float8_e4m3fn else sd[name]
+            )
+    return released_reference(raw, args), deq, args
+
+
+def raw_state(path) -> dict:
+    """Every tensor of the checkpoint files in `path`, as stored (FP8 / MXFP4 weights with their scales; the MXFP4 bytes
+    viewed as float4_e2m1fn_x2): the state dict of the released-numerics reference. `wo_a` alone is dequantized (to the
+    exact values, which bf16 holds): the reference keeps that projection in bf16, as DeepSeek's converter does."""
+    from safetensors.torch import load_file
+
+    out = {}
+    for f in sorted(pathlib.Path(path).glob("*.safetensors")):
+        for name, t in load_file(str(f)).items():
+            out[name] = t.view(torch.float4_e2m1fn_x2) if t.dtype == torch.int8 else t
+    for name in [n for n in out if n.endswith(".attn.wo_a.weight") and out[n].dtype == torch.float8_e4m3fn]:
+        out[name] = dequant_fp8(out[name], out.pop(name[:-7] + ".scale"))
+    return out
