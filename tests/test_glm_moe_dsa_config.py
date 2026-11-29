@@ -98,3 +98,11 @@ def test_truncated_keeps_the_indexer_types_in_step():
     cfg = ModelConfig.from_config_dict(_c()).truncated(5)
     assert cfg.num_layers == 5 and len(cfg.attn_layers) == 5 and cfg.indexer_types == tuple(_c()["indexer_types"][:5])
     assert cfg.moe_layers == (3, 4)
+
+
+def test_an_explicit_zero_routed_scaling_factor_is_kept():
+    """transformers multiplies every routed weight by routed_scaling_factor, zero included; only an absent or null
+    field takes the default."""
+    assert ModelConfig.from_config_dict(dict(_c(), routed_scaling_factor=0.0)).routed_scaling_factor == 0.0
+    assert ModelConfig.from_config_dict(dict(_c(), routed_scaling_factor=None)).routed_scaling_factor == 1.0
+    assert ModelConfig.from_config_dict(_c()).routed_scaling_factor == 2.5

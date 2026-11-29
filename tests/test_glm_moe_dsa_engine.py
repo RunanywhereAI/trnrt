@@ -48,7 +48,9 @@ def test_greedy_generation_matches_the_reference_with_the_sparse_selection(ref_d
     assert eng.runner.state is None and not eng.scheduler.cfg.recurrent
     prompts = _prompts(1, (5, 17, 11))
     sp = SamplingParams(temperature=0.0, max_new_tokens=6, ignore_eos=True)
-    for p, r in zip(prompts, eng.generate(prompts, sp)):
+    reqs = eng.generate(prompts, sp)
+    assert len(reqs) == len(prompts)
+    for p, r in zip(prompts, reqs):
         assert r.output_ids == _greedy(ref, p, 6)
     assert calls, "the indexer's selection never ran: no context was longer than index_topk"
 

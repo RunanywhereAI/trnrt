@@ -41,6 +41,20 @@ def test_topk_mask_leading_dims_and_infinities():
     assert torch.equal(topk.topk_mask(s, 9), topk.reference_mask(s, 9))
 
 
+@pytest.mark.parametrize("v", [float("inf"), float("-inf"), 3.0, 0.0])
+def test_tied_extreme_scores_select_the_lowest_index(v):
+    """A row whose largest scores are equal (also infinite ones) selects exactly keep of them, lowest index first."""
+    s = torch.tensor([[v, v, v], [v, v, v]])
+    assert topk.topk_mask(s, 1).tolist() == [[True, False, False], [True, False, False]]
+    for keep in (1, 2, 3):
+        assert torch.equal(topk.topk_mask(s, keep), topk.reference_mask(s, keep))
+
+
+def test_kth_value_is_not_collapsed_below_the_maximum():
+    lo, hi = topk.kth_value(torch.tensor([[9.0, 5.0, 1.0]]), 2)
+    assert lo.item() == 5.0 and hi.item() > 5.0
+
+
 def test_kth_value_brackets_the_threshold():
     g = torch.Generator().manual_seed(11)
     for name, s in _kinds(g, 6, 90).items():
@@ -52,6 +66,8 @@ def test_kth_value_brackets_the_threshold():
             assert bool(((s >= lo).sum(-1, keepdim=True) >= keep).all())
             above = (s >= hi).sum(-1, keepdim=True)
             assert bool(((hi == lo) | (above < keep)).all()), (name, keep)
+            # equal bounds only where the threshold is the row's maximum
+            assert bool(((hi != lo) | (lo == s.amax(-1, keepdim=True))).all()), (name, keep)
 
 
 def test_mask_indices_lists_the_selected_positions_in_order():

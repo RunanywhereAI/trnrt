@@ -134,7 +134,7 @@ def config_from_hf(cls, c: dict, eos_ids: tuple[int, ...] = ()) -> GlmMoeDsaConf
         moe_intermediate_size=c.get("moe_intermediate_size", 0) or 0, norm_topk_prob=c.get("norm_topk_prob", True),
         moe_layers=tuple(i for i in range(n) if experts and mlp[i] == "sparse"), attn_layers=tuple(specs),
         router_scoring="sigmoid", router_bias=bool(experts),
-        routed_scaling_factor=float(c.get("routed_scaling_factor") or 1.0),
+        routed_scaling_factor=float(1.0 if c.get("routed_scaling_factor") is None else c["routed_scaling_factor"]),
         n_shared_experts=(c.get("n_shared_experts") or 0) if experts else 0, n_group=c.get("n_group") or 1,
         topk_group=c.get("topk_group") or 1, indexer_types=tuple(types),
         mtp_index_share=bool(c.get("index_share_for_mtp_iteration", False)), **mtp, **cls._quant(c),
@@ -327,6 +327,17 @@ def dequant_blocks(w: torch.Tensor, scale: torch.Tensor | None, dtype: torch.dty
 # -- loading ---------------------------------------------------------------------------------
 
 
+def concat_parts(parts: list[tuple[torch.Tensor, torch.Tensor | None]], bk: int):
+    """Row-concatenate (w, scale) pieces of one fused weight (loader._concat's contract, with the block width given).
+    Pieces that disagree on being quantized are all dequantized, so the result is consistent either way."""
+    ws, ss = [p[0] for p in parts], [p[1] for p in parts]
+    if all(x is not None for x in ss):
+        return torch.cat(ws), torch.cat(ss)
+    if all(x is None for x in ss):
+        return torch.cat(ws), None
+    return torch.cat([dequant_blocks(w, s, torch.float32, bk) if s is not None else w.float() for w, s in parts]), None
+
+
 def assign(param, scale_param, w: torch.Tensor, s: torch.Tensor | None, dtype: torch.dtype, bk: int,
            fp8_max: float) -> None:
     """Store checkpoint data (w, s: fp32 scales [N, ceil(K / bk)] or None) into a model weight: FP8 plus scales when
@@ -367,8 +378,7 @@ def _load_experts(layer, ck, pre: str, cfg: GlmMoeDsaConfig, rank: int, tp: int,
         g, gs = ck.linear(f"{m}{e}.gate_proj", sl, block=bk)
         u, us = ck.linear(f"{m}{e}.up_proj", sl, block=bk)
         d, ds = ck.linear(f"{m}{e}.down_proj", cols=sl, block=bk)
-        put(_Slot(layer.w_gu, e), _slot(layer.w_gu_scale, e), torch.cat([g, u]),
-               torch.cat([gs, us]) if gs is not None else None)
+        put(_Slot(layer.w_gu, e), _slot(layer.w_gu_scale, e), *concat_parts([(g, gs), (u, us)], bk or 128))
         put(_Slot(layer.w_down, e), _slot(layer.w_down_scale, e), d, ds)
 
 
@@ -416,9 +426,8 @@ def _slot(param, e: int):
 
 def load_layer(model, layer, ck, i: int, pre: str, fp8_max: float = 240.0) -> None:
     """Fill layer i from the checkpoint names under pre (plain.load's callback)."""
-    from . import loader
-
     cfg, dtype, r, n = model.cfg, model.dtype, model.tp_rank, model.tp_size
+    blk = cfg.quant_block
 
     def assign_(param, scale_param, w, s):
         assign(param, scale_param, w, s, dtype, cfg.quant_block or 128, fp8_max)
@@ -428,8 +437,7 @@ def load_layer(model, layer, ck, i: int, pre: str, fp8_max: float = 240.0) -> No
 
     put(layer.in_norm, pre + "input_layernorm.weight")
     put(layer.post_norm, pre + "post_attention_layernorm.weight")
-    mla_rope.load_layer(layer, ck, pre, cfg, r, dtype, assign_, loader._concat, put)
-    blk = cfg.quant_block
+    mla_rope.load_layer(layer, ck, pre, cfg, r, dtype, assign_, lambda parts: concat_parts(parts, blk or 128), put)
     if layer.moe:
         if layer.ep:
             _load_experts_ep(layer, ck, pre, cfg, r, n, dtype, fp8_max)
@@ -440,14 +448,14 @@ def load_layer(model, layer, ck, i: int, pre: str, fp8_max: float = 240.0) -> No
         sh = part(cfg.moe_intermediate_size * cfg.n_shared_experts, r, n)
         base = pre + "mlp.shared_experts."
         assign_(layer.shared_gu, layer.shared_gu_scale,
-               *loader._concat([ck.linear(base + "gate_proj", sh, block=blk),
-                                ck.linear(base + "up_proj", sh, block=blk)]))
+               *concat_parts([ck.linear(base + "gate_proj", sh, block=blk),
+                              ck.linear(base + "up_proj", sh, block=blk)], blk or 128))
         assign_(layer.shared_down, layer.shared_down_scale, *ck.linear(base + "down_proj", cols=sh, block=blk))
     else:
         im = part(cfg.intermediate_size, r, n)
         assign_(layer.gate_up, layer.gate_up_scale,
-               *loader._concat([ck.linear(pre + "mlp.gate_proj", im, block=blk),
-                                ck.linear(pre + "mlp.up_proj", im, block=blk)]))
+               *concat_parts([ck.linear(pre + "mlp.gate_proj", im, block=blk),
+                              ck.linear(pre + "mlp.up_proj", im, block=blk)], blk or 128))
         assign_(layer.down, layer.down_scale, *ck.linear(pre + "mlp.down_proj", cols=im, block=blk))
 
 

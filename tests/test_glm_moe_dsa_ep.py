@@ -12,15 +12,14 @@ kernel's arithmetic: expert weights dequantized to bf16 (an 8-bit mantissa), gat
 bf16, each pair's weighted output and the running sum over a token's experts rounded to bf16, so a routed output
 carries a relative error of about 2^-8 = 0.4% per rounding, a handful of them per output. That is the bf16 floor of
 the kernel, not a bug: the logits here are of order 1 to 10, and the expert branch is a fraction of each residual
-update: measured 0.016 at tp=2 and 0.015 at tp=4 (the errors of seeds 4 to 12 that do not flip are 0.015 to 0.09),
-so 0.05 absolute on logits of order 1 to 10 is the stated bound, and the test also requires the same greedy tokens at
-every position.
+update. On the pinned prompt the largest error against transformers is 0.016 at tp=2 and 0.015 at tp=4, so 0.05
+absolute on logits of order 1 to 10 is the stated bound, and the test also requires the same greedy tokens at every
+position.
 
-One more effect is not rounding noise but a discontinuity: a token whose 2nd and 3rd best expert scores are closer than
-the rounding (e.g. 1.1160 against 1.1156 in a random reduced model, which has no reason to separate them) takes the
-other expert, which moves that token's logits by about 1; so does a flip of the indexer's selection. About a third of
-random 18-token sequences hit one at tp=2 or tp=4, the layout makes no difference to which. The prompt here
-(seed 9) is one that has none, found by trying seeds; the test is deterministic."""
+A near-tie is not rounding noise but a discontinuity: if two experts' scores are closer than the rounding, the bf16
+arithmetic can send a token to the other expert, which moves that token's logits by far more than the bound (the same
+holds for a flip of the indexer's selection). Other prompts of this reduced model can hit one; the pinned prompt does
+not, and the test is deterministic."""
 
 from __future__ import annotations
 

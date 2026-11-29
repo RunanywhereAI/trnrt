@@ -54,7 +54,7 @@ def _split(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
         torch.where(tiny + tiny < ys, tiny, ys * 0.5),
     )
     m = torch.minimum(torch.maximum(m, xs), ys)  # the means of subnormals can round outside the ends
-    return torch.where(pos | neg, torch.where(neg, -m, m), zero)
+    return torch.where(lo == hi, lo, torch.where(pos | neg, torch.where(neg, -m, m), zero))  # collapsed: keep the end
 
 
 def kth_value(scores: torch.Tensor, keep: int) -> tuple[torch.Tensor, torch.Tensor]:

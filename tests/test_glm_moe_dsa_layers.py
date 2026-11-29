@@ -58,10 +58,12 @@ def _reference_layers(ref, ids: list[int]):
         hooks.append(layer.register_forward_hook(lambda m, a, o: outs.append(o[0][0].detach())))
         if layer.self_attn.indexer is not None:
             hooks.append(layer.self_attn.indexer.register_forward_hook(lambda m, a, o, i=i: idx.__setitem__(i, o[0])))
-    with torch.no_grad():
-        ref(torch.tensor([ids]))
-    for h in hooks:
-        h.remove()
+    try:
+        with torch.no_grad():
+            ref(torch.tensor([ids]))
+    finally:  # the reference is shared by the module's tests: no hook outlives this call
+        for h in hooks:
+            h.remove()
     return outs, idx
 
 
@@ -220,13 +222,16 @@ def test_layer_graphs_carry_the_selection_through_the_scratch(ref_dir, groups):
     """The runner traces runs of layers as separate graphs (models/plain.py group_fn: each layer a flat view of its
     attributes and tensors). A prefill chunk of 8 rows over 32 keys run that way, one graph per layer, per pair of
     layers or whole, gives the very logits of the whole-model call: the shared layers read what the full layer before
-    them wrote to the scratch, whichever graph that was."""
+    them wrote to the scratch, whichever graph that was. The two runs have caches of their own (two models), both
+    holding positions 0 to 23, so a piecewise run that skipped writing the chunk's rows would read zeros."""
     _, path = ref_dir
     ids = _ids(6, 32)
-    model = _model(path)
+    whole_model, model = _model(path), _model(path)
+    h_whole = Harness(whole_model, page_size=4, num_pages=64, seqs=1)
+    h_whole.prefill(ids[:24], start=0, seq=0, bucket=24)
+    whole = h_whole.prefill(ids[24:], start=24, seq=0)  # 8 rows, no padding
     h = Harness(model, page_size=4, num_pages=64, seqs=1)
     h.prefill(ids[:24], start=0, seq=0, bucket=24)
-    whole = h.prefill(ids[24:], start=24, seq=0)  # 8 rows, no padding
     pos = torch.arange(24, 32)
     table = torch.tensor(h.pages(0)[:8])
     slot = h._slots(0, pos)

@@ -120,7 +120,8 @@ def init_layer(layer, cfg, spec, i: int, nh: int, p, lin) -> None:
 
 def load_layer(layer, ck, pre: str, cfg, rank: int, dtype, assign, concat, put) -> None:
     """Fill the attention parameters from a checkpoint (names of zai-org/GLM-5.3), as attention rank `rank`.
-    assign(param, scale_param, w, s) and concat(parts) are loader._assign / loader._concat, put(param, name) copies a
+    assign(param, scale_param, w, s) and concat(parts) store a weight and row-concatenate (w, scale) pieces
+    (glm_moe_dsa.assign / concat_parts), put(param, name) copies a
     norm weight."""
     m = layer.spec.mla
     a = pre + "self_attn."

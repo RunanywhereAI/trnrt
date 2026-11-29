@@ -215,3 +215,44 @@ def test_dequant_blocks_with_a_partial_last_block():
     want = w * torch.cat([s[:, :1].expand(2, 32), s[:, 1:].expand(2, 16)], dim=1)
     assert torch.equal(got, want)
     assert torch.equal(dequant_blocks(w, None, torch.float32, 32), w)
+
+
+def test_dequant_blocks_mixed_pieces_of_a_fused_weight():
+    """concat_parts with one piece FP8 and one not: all dequantized, with the configured block width."""
+    from trnrt.models.glm_moe_dsa import concat_parts
+
+    w = torch.arange(2 * 48, dtype=torch.float32).view(2, 48).to(torch.float8_e4m3fn)
+    s = torch.tensor([[2.0, 3.0], [5.0, 7.0]])
+    plain = torch.ones(3, 48)
+    full = torch.cat([s[:, :1].expand(2, 32), s[:, 1:].expand(2, 16)], dim=1)
+    for parts in ([(w, s), (plain, None)], [(plain, None), (w, s)]):
+        got, scale = concat_parts(parts, 32)
+        assert scale is None and got.shape == (5, 48)
+        quantized = got[:2] if parts[0][1] is not None else got[3:]
+        assert torch.equal(quantized, w.float() * full)
+    both, scale = concat_parts([(w, s), (w, s)], 32)
+    assert both.dtype == torch.float8_e4m3fn and scale.shape == (4, 2)
+
+
+def test_a_fused_weight_with_one_unquantized_piece_loads(ref_dir, tmp_path):
+    """A checkpoint that leaves one projection of a fused pair unquantized (an expert's up_proj, another expert's
+    gate_proj, an attention layer's kv_a_proj_with_mqa beside an FP8 q_a_proj) loads, and matches the transformers model
+    holding the dequantized weights (block 32, fp32, atol 1e-4)."""
+    from transformers import GlmMoeDsaForCausalLM
+
+    _, path = ref_dir
+    fp8, deq = str(tmp_path / "fp8"), str(tmp_path / "deq")
+    quantize_checkpoint(path, fp8, deq, 32)
+    w, d = load_file(os.path.join(fp8, "model.safetensors")), load_file(os.path.join(deq, "model.safetensors"))
+    for name in (
+        "model.layers.2.mlp.experts.0.up_proj",
+        "model.layers.2.mlp.experts.1.gate_proj",
+        "model.layers.0.self_attn.kv_a_proj_with_mqa",
+        "model.layers.1.mlp.up_proj",
+    ):
+        w[name + ".weight"] = d[name + ".weight"]
+        del w[name + ".weight_scale_inv"]
+    save_file(w, os.path.join(fp8, "model.safetensors"), metadata={"format": "pt"})
+    ref = GlmMoeDsaForCausalLM.from_pretrained(deq, dtype=torch.float32).eval()
+    ids = _ids(14)
+    torch.testing.assert_close(_run(_load(fp8), ids), _logits(ref, ids), atol=ATOL, rtol=0)
