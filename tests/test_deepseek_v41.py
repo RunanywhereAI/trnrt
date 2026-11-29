@@ -47,7 +47,7 @@ def reference_args():
 
 
 # ---------------------------------------------------------------------------------------------- the parser
-def test_the_released_config_parses_through_the_family_dispatch(cfg):
+def test_the_released_config_parses_through_the_family_dispatch(cfg, hf):
     assert type(cfg) is D.DeepseekV41Config and isinstance(cfg, ModelConfig)
     assert cfg.architecture == "DeepseekV41ForCausalLM"
     assert (cfg.num_layers, cfg.num_heads, cfg.hidden_size, cfg.vocab_size) == (40, 64, 5120, 129280)
@@ -55,6 +55,11 @@ def test_the_released_config_parses_through_the_family_dispatch(cfg):
     assert cfg.router_scoring == "sqrtsoftplus" and cfg.router_bias and cfg.routed_scaling_factor == 1.5
     assert (cfg.num_experts, cfg.num_experts_per_tok, cfg.n_shared_experts) == (384, 6, 1)
     assert cfg.moe_layers == tuple(range(40)) and not cfg.tie_word_embeddings
+    text = hf[
+        "text_config"
+    ]  # the fields the key-coverage test allowlists as "read separately" are read from the config
+    assert cfg.tie_word_embeddings == text["tie_word_embeddings"]
+    assert cfg.max_position_embeddings == text["max_position_embeddings"]
     # DeepSeek's quantization is the checkpoint reader's (32 x 32 e8m0 blocks, MXFP4 experts): the generic block-FP8 fields
     # of ModelConfig._quant, which would misread it, stay unset
     assert cfg.expert_dtype == "fp4" and cfg.quant_block is None and not cfg.quant_blockwise
@@ -125,6 +130,13 @@ def test_the_config_refuses_what_is_not_implemented(hf):
         parse(index_topk=None)
     with pytest.raises(ValueError, match="original_max_position_embeddings"):
         parse(rope_scaling={"rope_type": "yarn", "factor": 16, "beta_fast": 32, "beta_slow": 1})
+
+
+def test_tie_word_embeddings_and_max_positions_come_from_the_config(hf):
+    """A hard-coded value would pass on the released numbers: other values must come through."""
+    c = {**hf, "text_config": {**hf["text_config"], "tie_word_embeddings": True, "max_position_embeddings": 12345}}
+    cfg = ModelConfig.from_config_dict(c, ())
+    assert cfg.tie_word_embeddings is True and cfg.max_position_embeddings == 12345
 
 
 def test_a_truncated_config_cuts_the_spec_too(cfg):
@@ -299,6 +311,22 @@ def test_a_bfloat16_device_topk_still_picks_the_real_entries():
         logits = torch.tensor([[0.3, 2.0, float("nan"), -1.0, 1.5, 0.1, -0.2, 0.8]])
         _, idx = D.route(logits, torch.zeros(8), 2, True, 1.5, 1.0)
         assert sorted(idx.flatten().tolist()) == [1, 4]
+
+
+def test_ids_a_device_top_k_returns_out_of_range_are_clamped_into_the_row(monkeypatch):
+    """A device top-k answered 0xFFFFFFFF for every id of a row it could not rank. Whatever the top-k returns, the ids that
+    feed a gather or scatter leave `safe_topk` and `route` inside the row: here every id of every row is out of range."""
+    real = torch.topk
+
+    def hostile(x, k, dim=-1, largest=True, sorted=True, out=None):  # noqa: A002 - torch.topk's signature
+        r = real(x, k, dim=dim, largest=largest, sorted=sorted)
+        return torch.return_types.topk((r.values, torch.full_like(r.indices, 0xFFFFFFFF)))
+
+    monkeypatch.setattr(torch, "topk", hostile)
+    idx = safe_topk(torch.randn(2, 3, 8), 4)
+    assert idx.shape == (2, 3, 4) and ((idx >= 0) & (idx < 8)).all() and (idx == 7).all()
+    _, ids = D.route(torch.randn(5, 16), torch.zeros(16), 3, True, 1.0, 1.0)
+    assert ids.shape == (5, 3) and ((ids >= 0) & (ids < 16)).all()
 
 
 def test_the_top_k_is_called_in_its_function_form(monkeypatch):

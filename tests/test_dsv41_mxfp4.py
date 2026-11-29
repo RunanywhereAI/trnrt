@@ -190,7 +190,7 @@ def test_refit_matches_deepseeks_own_dequantization():
 
 # ------------------------------------------------------------------------------------ quant_from_hf
 def released_quant() -> dict:
-    return json.loads((FIXTURES / "release_config.json").read_text())
+    return json.loads((FIXTURES.parent / "DeepSeek-V4.1-Flash-config.json").read_text())
 
 
 def test_quant_from_hf_reads_the_released_scheme():

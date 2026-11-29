@@ -113,6 +113,19 @@ def test_the_config_and_the_dispatch_build_the_adapter(tiny):
     )  # the engine's pool sizing is the layers' real widths
 
 
+def test_the_test_helpers_follow_the_configuration_and_the_token_count(tmp_path):
+    """`reference` builds the model of the ModelArgs `make` returned, overrides on top; `greedy` of no tokens runs nothing."""
+    state, args = U.make(tmp_path, seed=1, window_size=8)
+    assert args.window_size == 8
+    ref = U.reference(state, args)
+    assert (
+        ref.layers[0].attn.window_size == 8
+        and U.reference(state, args, window_size=16).layers[0].attn.window_size == 16
+    )
+    assert U.greedy(ref, [1, 2, 3], 0) == [] and U.greedy(ref, [1, 2, 3], -1) == []
+    assert len(U.greedy(ref, [1, 2, 3], 2)) == 2
+
+
 def test_a_page_size_that_would_split_a_compressed_group_is_refused(tiny):
     path, _, _ = tiny
     model = load(path)

@@ -16,6 +16,7 @@ dequantized weights differ from the originals by the quantization error, which t
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import pathlib
 
@@ -159,14 +160,18 @@ def make(path, seed: int = 0, n_files: int = 3, **overrides):
 
 
 def reference(state: dict, args=None, seed: int = 0, **overrides):
-    """A vendored-reference model (exact mode, fp32) holding `state`."""
-    ref, _ = harness.build(seed, engram=True, **overrides)
+    """A vendored-reference model (exact mode, fp32) holding `state`, of the configuration `args` (the ModelArgs `make`
+    returned; the harness's SMALL with Engram when None) with `overrides` applied on top."""
+    config = {} if args is None else dataclasses.asdict(args)
+    ref, _ = harness.build(seed, engram=True, **{**config, **overrides})
     ref.load_state_dict(state, strict=True)
     return ref
 
 
 def greedy(ref, prompt: list[int], n: int) -> list[int]:
     """n greedy tokens after `prompt`: the reference's prefill, then its decode step by step."""
+    if n <= 0:
+        return []
     ids = torch.tensor([prompt])
     out = [int(harness.logits(ref, ids)[0, -1].argmax())]
     for t in range(len(prompt), len(prompt) + n - 1):

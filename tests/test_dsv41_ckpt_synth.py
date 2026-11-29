@@ -318,6 +318,21 @@ def test_dense_shards_reassemble(ck, layout):
                 assert torch.equal(ck.shard(n, lays[1]), ck.shard(n, lays[1 + a])), n
 
 
+def test_shard_along_an_explicit_dim_normalises_negative_dims_and_refuses_bad_ones(ck):
+    """`dim` splits evenly over the ranks along that axis: -1 of a 1-D tensor is its rows (not columns), -1 of a matrix its
+    columns, -2 its rows; a dim outside the tensor's axes is an error."""
+    lay = [C.RankLayout(2, r) for r in (0, 1)]
+    vec, mat = "layers.0.attn.attn_sink", "embed.weight"
+    whole_vec, whole_mat = ck.get(vec), ck.get(mat)
+    assert torch.equal(torch.cat([ck.shard(vec, lo, dim=-1) for lo in lay]), whole_vec)
+    assert torch.equal(torch.cat([ck.shard(vec, lo, dim=0) for lo in lay]), whole_vec)
+    assert torch.equal(torch.cat([ck.shard(mat, lo, dim=-1) for lo in lay], dim=1), whole_mat)
+    assert torch.equal(torch.cat([ck.shard(mat, lo, dim=-2) for lo in lay], dim=0), whole_mat)
+    for name, bad in ((vec, 1), (vec, -2), (mat, 2), (mat, -3)):
+        with pytest.raises(ValueError, match="dim"):
+            ck.shard(name, lay[0], dim=bad)
+
+
 def test_tp2_shards_concatenate_to_tp1(ck):
     """At tp=2 (attention TP 2 too) the two ranks' shards of each cut tensor are the halves of the tp=1 tensor, along
     the axis the layout cuts: vocabulary and shared-expert w1 / w3 rows, w2 and wo_b columns, heads, o_groups."""

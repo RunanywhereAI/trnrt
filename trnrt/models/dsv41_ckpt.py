@@ -810,8 +810,11 @@ class V41Checkpoint:
         _check_shape(name, shape, self.geom)
         sp: tuple[Span | None, Span | None] | None
         if dim is not None:
-            span = _even(shape[dim], layout.tp, layout.rank, name)
-            sp = (span, None) if dim == 0 else (None, span)
+            if not -len(shape) <= dim < len(shape):
+                raise ValueError(f"{name}: dim {dim} for a tensor of shape {tuple(shape)}")
+            axis = dim % len(shape)  # -1 of a 1-D tensor is its rows, not its columns
+            span = _even(shape[axis], layout.tp, layout.rank, name)
+            sp = (span, None) if axis == 0 else (None, span)
         else:
             sp = shard_span(name, shape, self.geom, layout)
         if sp is None:

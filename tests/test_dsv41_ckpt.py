@@ -1,14 +1,16 @@
 """DeepSeek-V4.1-Flash's checkpoint reader (trnrt/models/dsv41_ckpt.py) against the released checkpoint's headers.
 
-Fixtures (tests/fixtures/deepseek_v41/, MIT, THIRD_PARTY_NOTICES.md):
+Fixtures (MIT, THIRD_PARTY_NOTICES.md):
 
-- `release_config.json`: `config.json` of deepseek-ai/DeepSeek-V4.1-Flash at revision
+- `tests/fixtures/DeepSeek-V4.1-Flash-config.json`: `config.json` of deepseek-ai/DeepSeek-V4.1-Flash at revision
   2cba9e42aa026125f3ed06c6d98c1db82f7ca027, byte for byte.
-- `release_headers.json.gz`: for each of the 96,085 tensors of that revision, `[dtype, shape, shard number]`. Derived by
-  reading the header of each of the 48 `model-0000k-of-00048.safetensors` files with an HTTP range request (the first 8
-  bytes give the header's length, the next bytes are its JSON) and keeping each entry's dtype and shape. The names and
-  shard numbers equal the revision's `model.safetensors.index.json`, which the test below checks against the names.
-  No tensor data is in it.
+- `tests/fixtures/deepseek_v41/release_headers.json.gz`: for each of the 96,085 tensors of that revision, `[dtype, shape,
+  shard number]`. Derived by reading the header of each of the 48 `model-0000k-of-00048.safetensors` files with an HTTP
+  range request (the first 8 bytes give the header's length, the next bytes are its JSON) and keeping each entry's
+  dtype and shape. When it was made, each name's shard number was compared with the revision's
+  `model.safetensors.index.json` (the same 96,085 names, every shard number equal); the index is not in this repository,
+  so the tests below do not repeat that comparison: they check the names, the shard numbers' range and the draft
+  stages' shards. No tensor data is in it.
 
 What is checked here: the name map covers every tensor of the release (counts by kind; the vision, aligner, image and
 draft-stage tensors are listed as skipped), the synthetic checkpoints of the other test file have exactly the release's
@@ -38,7 +40,7 @@ def headers() -> dict[str, list]:
 
 @pytest.fixture(scope="module")
 def config() -> dict:
-    return json.loads((FIXTURES / "release_config.json").read_text())
+    return json.loads((FIXTURES.parent / "DeepSeek-V4.1-Flash-config.json").read_text())
 
 
 @pytest.fixture(scope="module")
@@ -96,7 +98,9 @@ def test_geometry_refuses_what_it_does_not_read(config):
 
 # ----------------------------------------------------------------------------------- the name map
 def test_headers_name_exactly_the_releases_tensors(headers):
-    """96,085 tensors in 48 shards, the counts of DeepSeek's index (510 GB in total)."""
+    """96,085 tensors; shard numbers 1 to 48 all occur and the draft stages' tensors (2,401) sit in shards 44 to 46, as the
+    release's index has them. (The shard number of each tensor was compared with that index when the fixture was made;
+    the index is not in the repository, so that comparison is not repeated here.)"""
     assert len(headers) == 96085
     assert {v[2] for v in headers.values()} == set(range(1, 49))
     assert sum(1 for n in headers if n.startswith("mtp.")) == 2401  # the draft stages, shards 44 to 46
