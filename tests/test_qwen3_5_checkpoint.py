@@ -176,3 +176,13 @@ def test_rope_theta_is_read_from_the_older_rope_scaling_when_rope_parameters_is_
         text(rope_parameters=None, rope_scaling={"rope_type": "default", "rope_theta": 123456})
     )
     assert {s.rope_theta for s in cfg.attn_layers if isinstance(s, AttnSpec)} == {123456.0}
+
+
+def test_a_root_rope_scaling_does_not_reach_the_text_decoder():
+    """transformers builds the text decoder's config from text_config alone: a root-level rope_scaling of the composite
+    config does not override text_config's rope_parameters."""
+    c = json.loads(json.dumps(RELEASED))
+    c["text_config"]["rope_parameters"] = {"rope_type": "default", "rope_theta": 5.0, "partial_rotary_factor": 0.25}
+    c["rope_scaling"] = {"rope_type": "default", "rope_theta": 123456}
+    cfg = ModelConfig.from_config_dict(c)
+    assert {s.rope_theta for s in cfg.attn_layers if isinstance(s, AttnSpec)} == {5.0}

@@ -70,7 +70,7 @@ def config_from_hf(cls: type[ModelConfig], c: dict, eos_ids: tuple[int, ...]) ->
         raise NotImplementedError("attention_bias (q / k / v / o projections here have no bias)")
     # transformers' rule: a non-empty older rope_scaling replaces rope_parameters; the top-level rope_theta fills a theta
     # still missing (transformers' configuration_utils standardize_rope_params)
-    scaling = t.get("rope_scaling") or c.get("rope_scaling")
+    scaling = t.get("rope_scaling")  # the text decoder's own, as transformers builds it from text_config alone
     rope = dict(scaling) if scaling else dict(t.get("rope_parameters") or {})
     if (rope.get("rope_type") or rope.get("type") or "default") != "default":
         raise NotImplementedError(f"rope type {rope.get('rope_type') or rope.get('type')!r} (rope_parameters / "

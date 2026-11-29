@@ -188,19 +188,15 @@ class EngineCaches(A.Caches):
         """The deferred writes, after every read of the graph: ONE flat index_copy_ per tensor, of the rows in the order
         of the calls that queued them. index_copy_ leaves a destination that appears twice in its index undefined, so
         every row of a destination written more than once carries the value of the LAST queued row of that destination:
-        whichever copy lands, the later value does, as it would in place. The shapes are static (no row is dropped): a
-        stable sort groups equal destinations, a reversed running minimum finds the end of each run."""
+        whichever copy lands, the later value does, as it would in place. The shapes are static (no row is dropped) and
+        nothing is sorted: an amax scatter of the queue positions over the tensor's rows finds each destination's last
+        queued row. Whether that scatter lowers on the device is not known (not run there)."""
         for target, slots, vals in self._pending.values():
             slot, val = torch.cat(slots), torch.cat(vals)
-            n = slot.numel()
-            order = torch.arange(n, device=slot.device)
-            sorted_slot, perm = torch.sort(slot, stable=True)  # equal destinations keep their queue order
-            last_of_all = torch.ones(1, dtype=torch.bool, device=slot.device)
-            run_end = torch.cat([sorted_slot[1:] != sorted_slot[:-1], last_of_all])
-            end = torch.where(run_end, order, torch.full_like(order, n))
-            last = torch.flip(torch.cummin(torch.flip(end, [0]), 0).values, [0])  # the end of each position's run
-            src = torch.empty_like(perm).scatter_(0, perm, perm[last])  # a queued row -> the last row of its destination
-            target.index_copy_(0, slot, val[src])
+            order = torch.arange(slot.numel(), device=slot.device)
+            last = torch.full((target.shape[0],), -1, dtype=order.dtype, device=slot.device)
+            last = last.scatter_reduce(0, slot, order, reduce="amax")  # each destination's last queued row
+            target.index_copy_(0, slot, val[last[slot]])
         self._pending.clear()
 
     def put_history(self, new: torch.Tensor, new_ckpt: torch.Tensor | None) -> None:
