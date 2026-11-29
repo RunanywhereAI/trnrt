@@ -395,7 +395,7 @@ class LLMEngine:
         # The scheduler (engine/scheduler.py) runs the served prefix-cache rules for a recurrent model: a hit resumes from
         # the deepest state checkpoint at or below it, checkpoints are written inside prefill chunks and at every page
         # boundary in decode, and a checkpoint a newer one dominates is freed when its path is released. A model with no
-        # recurrent state (every layer attends over its KV cache: models/families.py) resumes any cached page-aligned
+        # recurrent state (every layer attends over its KV cache: models/families.py) resumes its longest cached page-aligned
         # prefix and has no state pool.
         # GLM-5.3-Flash is served with its linear-attention layers: a truncation of it that keeps none (num_layers) is
         # refused as before. Only a family of models/families.py may have no recurrent state.

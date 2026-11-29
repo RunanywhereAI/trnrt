@@ -9,13 +9,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 - Three experimental model families: Qwen3.8-27B (`Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM`), GLM-5.3
   (`GlmMoeDsaForCausalLM`) and DeepSeek-V4.1-Flash (`DeepseekV41ForCausalLM`). Each matches an upstream reference on
-  CPU on reduced random configurations (transformers 5.17.0 for the first two, DeepSeek's released inference code for
-  the third) and none has run on Trainium2 yet ([docs/MODELS.md](docs/MODELS.md)). GLM-5.3-Flash is unchanged.
+  CPU on reduced random configurations (transformers 5.17.0 for the first two; for the third, DeepSeek's released
+  inference code run in fp32 with its stale index-key read corrected and its activation quantisation off) and none
+  has run on Trainium2 yet ([docs/MODELS.md](docs/MODELS.md)). GLM-5.3-Flash's code paths are unchanged.
 - The model family is chosen from `config.json`'s architecture (`trnrt/models/families.py`); a family's module is
   imported only when its architecture is named. The families share a single-stream decoder base
   (`trnrt/models/plain.py`).
-- The engine serves a model with no recurrent state (every layer attends over its KV cache): a prefix hit resumes any
-  cached page-aligned prefix, with no state checkpoints. Such a model runs without the host cache tier, which restores
+- The engine serves a model with no recurrent state (every layer attends over its KV cache): a prefix hit resumes the
+  longest cached page-aligned prefix before the prompt's last token, with no state checkpoints. Such a model runs without the host cache tier, which restores
   prefixes from state checkpoints; the engine logs that the tier is off.
 - Reasoning and tool-call parsers per family: `qwen3` reasoning and `qwen3_coder` tool calls for Qwen3.8-27B, GLM's
   for GLM-5.3, `deepseek_v41` reasoning and DSML tool calls for DeepSeek-V4.1-Flash. `/model_info` names the served

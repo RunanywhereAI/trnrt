@@ -46,8 +46,9 @@ Both kernels first compute the routing plan on the device (which local expert ea
 among its expert's pairs, the pass tables), so the graph is the same for every routing and every rank (the local
 expert map is data). At LNC 2 the two physical cores of a logical core each trace the kernel (grid 2): when I / 128
 and H / 512 are even the passes are split between them (each core computes half of the I-chunks for gate_up, the two
-halves of a^T are exchanged, each core computes half of the output columns for down from the whole a^T), which gives
-the unsplit values bit for bit; otherwise both cores run the whole kernel and only program 0 writes.
+halves of a^T are exchanged, each core computes half of the output columns for down from the whole a^T), the same
+arithmetic as the unsplit kernel by construction (not yet compared on a device); otherwise both cores run the whole
+kernel and only program 0 writes.
 
 emulate() is the arithmetic of both kernels in torch, pass by pass in the order the kernels run them.
 """
@@ -400,8 +401,8 @@ if nki is not None:
 
     def _dq_tile(dst, src, sc, eng: int):
         """One [128, 128] fp8 tile times its scale sc (fp32 [128, 1], the same on every partition) into bf16, rounded
-        once, on the vector engine (eng 0) or the scalar engine (eng 1). Alternating the two engines over a run of
-        tiles keeps both busy."""
+        once, on the vector engine (eng 0) or the scalar engine (eng 1). A run of tiles alternates the two engines, so
+        that both can work at once (not measured)."""
         if eng == 0:
             nisa.tensor_scalar(dst=dst, data=src, op0=nl.multiply, operand0=sc, engine=nisa.vector_engine)
         else:
@@ -409,8 +410,8 @@ if nki is not None:
 
     def _lnc_setup(spl: int, M: int, H: int, lws):
         """The LNC layout of a kernel call: dict(npg, pid, sp, wr, rcv). At LNC 2 every kernel of this module is
-        launched with grid 2 and traced once per program (so npg and pid are Python ints in the trace); a grid-1
-        launch is not used there, because the compiler lays out a kernel's device loops for one core only.
+        launched with grid 2 and traced once per program (so npg and pid are Python ints in the trace), as the other
+        LNC-2 kernels of this repository are; a grid-1 launch is not used.
         sp: the split (spl 1 and two programs): each program takes half of the I-chunks and half of the output columns
         (_pass), and the receive buffers of the a^T exchange are allocated here, before anything else and in the same
         order in both traces, so that they sit at the same SBUF address on both cores (the peer's sendrecv writes
@@ -1193,7 +1194,7 @@ def small_kernel():
 
 def grid() -> int:
     """The grid every kernel of this module is launched at: the runtime's LNC (platform.nki_grid, 2 on trn2). At LNC 2
-    the kernels see two programs (_lnc_setup); the compiler does not accept a grid-1 launch of their device loops."""
+    the kernels see two programs (_lnc_setup), as the other LNC-2 kernels of this repository do."""
     from .. import platform
 
     return platform.nki_grid()

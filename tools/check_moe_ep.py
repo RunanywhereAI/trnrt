@@ -10,7 +10,7 @@ host: the small-lane kernel for up to 128 rows, the dequantize-first kernel abov
 of the runs (`--skew`) put a third of the tokens on one local expert, so the overflow passes run too. Prints, per
 count of rows, the largest difference from the emulation as a share of the emulation's largest output and the number
 of output values that differ at all, and exits 1 if a share is above `--tol` or a value is not finite. The first
-call of each shape compiles it (minutes).
+call of each shape compiles it.
 
 Needs the Neuron SDK image on a trn2 instance. The kernels are opt-in and this check is how a maintainer finds out
 whether they run: a compile or runtime failure is printed with its message and counted as a failure.

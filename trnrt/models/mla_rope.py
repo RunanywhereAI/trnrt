@@ -15,7 +15,7 @@ evens then odds) on the rope part of q and on kr.
 
 Cache and attention form. The paged cache holds, per token, ONE latent "head": K = c [1, r] and V = the rotated rope
 key kr [dr], followed on a layer that runs its own indexer by that indexer's key [Di]. Attention is computed on the
-latents by weight absorption, exactly equal to transformers' expanded form:
+latents by weight absorption, algebraically equal to transformers' expanded form (the tests compare them in fp32):
 
     score_h(l) = (q_nope_h W_UK[h]) . c_l + q_rope_h . kr_l,   out_h = (sum_l p_h(l) c_l) W_UV[h]^T
 

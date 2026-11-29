@@ -2,8 +2,9 @@
 the chat formats its output takes.
 
 GLM-5.3-Flash is not listed here. Its config parser and loader stay where they were (models/glm5_next.py, the
-DecoderForCausalLM table in models/loader.py), and both dispatch tables try it first, so its ModelConfig, its classes
-and its import graph are exactly what they were before any other family existed. This module imports nothing: a
+DecoderForCausalLM table in models/loader.py), and both dispatch tables try it first, so its ModelConfig and its
+classes are what they were before any other family existed, and its path imports no module of another family (its
+graphs and cache keys are expected unchanged; tools/graph_equiv.py is what proves that). This module imports nothing: a
 family's module is imported by `module()` only when a config.json names one of its architectures, never at package
 import, because the order modules are first imported in can change the spelling of traced graphs and with it every
 compile cache key (trnrt/compile/capture.py).

@@ -401,7 +401,7 @@ def load(cls, path: str, cfg: ModelConfig, dtype: torch.dtype, device: torch.dev
          fp8_max: float = 240.0, vocab_parallel: bool = False, moe_kernel: str = "xla", attn_tp: int | None = None,
          attn_group=None, mtp: bool = False, prefix: str = "model."):
     """Build `cls` on the meta device and fill it from a safetensors checkpoint module by module (as models/loader.py
-    load_model does), so host memory peaks at one layer per rank. load_layer(model, layer, ck, i, pre): fills layer i
+    load_model does): each layer is staged and filled one at a time (peak host memory is not measured). load_layer(model, layer, ck, i, pre): fills layer i
     from the checkpoint names under pre (f"{prefix}layers.{i}."); a buffer a layer needs on the device is registered
 there, after its parameters are materialised (a layer built on the meta device has none of its own). The embedding, the final norm and the lm_head are
     filled here; the composite checkpoints' model.language_model. names read as model. (loader._Checkpoint)."""

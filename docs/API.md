@@ -21,10 +21,11 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 - GLM-5.3-Flash always reasons: its chat template has no switch to turn thinking off, so
   `"chat_template_kwargs": {"enable_thinking": false}` is refused. `"reasoning_effort"` sets how hard it reasons:
   `"low"`, `"high"` or `"max"`, the default. Other values are refused, since the template would answer them at max.
-  The experimental families' templates take their own efforts, and refuse others with a 400 ([MODELS.md](MODELS.md)):
+  The experimental families take their own templates' efforts, and the server refuses others with a 400
+  ([MODELS.md](MODELS.md)):
   Qwen3.8-27B `"xhigh"` (its default), `"medium"` or `"low"`; DeepSeek-V4.1-Flash `"low"`, `"medium"`, `"high"` (its
   default) or `"max"`, or an integer from 1 to 100. Both templates also take `chat_template_kwargs.enable_thinking`,
-  whose `false` turns reasoning off. The Responses and Messages APIs below map onto the same fields, so the same values
+  whose `false` turns reasoning off (DeepSeek-V4.1-Flash's own `thinking_mode` wins when both are given). The Responses and Messages APIs below map onto the same fields, so the same values
   apply there.
 - `max_tokens` counts reasoning too. Without it, a chat request may generate up to the rest of the context
   (`--max-model-len` minus the prompt); a completion stops at 16 tokens, the OpenAI API's default.
