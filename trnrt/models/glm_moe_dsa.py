@@ -264,16 +264,19 @@ def route(cfg: GlmMoeDsaConfig, layer, x: torch.Tensor):
     # expert gather. So NaN and -inf become the lowest fp32 value (the dtype the top-k runs in), the masked groups
     # take it too, and the ids are clamped. The constants are tensors of the scores' dtype: a Python float meeting a
     # tensor in a traced graph can lower through f64, which neuronx-cc refuses. Rows with finite scores are unchanged.
+    # Every top-k here is sorted (torch's default): neuronx-cc lowers that to its TopK, and an unsorted one to a full
+    # sort of the row, which it refuses on trn2 (NCC_EVRF029, "Operation sort is not supported on trn2", over the
+    # router's [T, 256] row; GLM-5.3, SDK 2.32, neuronx-cc 2.27).
     lo = scores.new_full((), torch.finfo(scores.dtype).min)
     choice = scores + layer.router_bias
     choice = torch.where((choice != choice) | (choice < lo), lo, choice)  # NaN != NaN; -inf < lowest finite
     if G > 1:  # group-limited routing; with one group (GLM-5.3: n_group 1) every expert is in it, so no group step
         group_scores = choice.view(-1, G, E // G).topk(2, dim=-1)[0].sum(dim=-1)
-        group_idx = torch.topk(group_scores, k=cfg.topk_group, dim=-1, sorted=False)[1].clamp(0, G - 1)
+        group_idx = torch.topk(group_scores, k=cfg.topk_group, dim=-1)[1].clamp(0, G - 1)
         group_mask = torch.zeros_like(group_scores).scatter_(1, group_idx, 1)
         keep = group_mask.unsqueeze(-1).expand(-1, G, E // G).reshape(-1, E).bool()
         choice = torch.where(keep, choice, lo)
-    ids = torch.topk(choice, k=cfg.num_experts_per_tok, dim=-1, sorted=False)[1]
+    ids = torch.topk(choice, k=cfg.num_experts_per_tok, dim=-1)[1]
     ids = ids.clamp(0, E - 1)
     w = scores.gather(1, ids)
     if cfg.norm_topk_prob:

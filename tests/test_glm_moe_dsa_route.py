@@ -78,3 +78,21 @@ def test_a_nan_or_infinite_row_gets_expert_ids_in_range(G, topk_group, monkeypat
     ids, _ = glm_moe_dsa.route(cfg, layer, x)
     assert ids.min() >= 0 and ids.max() < cfg.num_experts
     assert set(ids[0].tolist()) == set(rid[0].tolist()) and set(ids[3].tolist()) == set(rid[3].tolist())
+
+
+@pytest.mark.parametrize(("G", "topk_group"), [(1, 1), (4, 2)])
+def test_every_top_k_of_the_router_is_sorted(G, topk_group, monkeypatch):
+    """neuronx-cc lowers a sorted top-k to its TopK and an unsorted one to a full sort of the row, which it refuses on
+    trn2 (NCC_EVRF029 over the router's [1, 256] row, SDK 2.32): the router never asks for sorted=False."""
+    cfg, layer = _cfg(G=G, topk_group=topk_group), _layer()
+    x = torch.randn(3, 32, generator=torch.Generator().manual_seed(3))
+    real, calls = torch.topk, []
+
+    def recording_topk(t, k, dim=-1, largest=True, sorted=True):  # noqa: A002  torch.topk's own argument names
+        calls.append(sorted)
+        return real(t, k, dim=dim, largest=largest, sorted=sorted)
+
+    monkeypatch.setattr(torch, "topk", recording_topk)
+    monkeypatch.setattr(torch.Tensor, "topk", recording_topk)
+    glm_moe_dsa.route(cfg, layer, x)
+    assert calls and all(calls), calls
