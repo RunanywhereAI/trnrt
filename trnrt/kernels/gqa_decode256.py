@@ -178,6 +178,7 @@ def attend(q, k, v, k_cache, v_cache, table, positions, page_size: int, scale: f
     early_exit = (early_exit and B <= EXIT_MAX_ROWS and s_prior >= EXIT_MIN_PRIOR and s_prior % EXIT_ALIGN == 0
                   and page_size % EXIT_BLOCK == 0)  # else every tile of the rung
     tbl, block_len = exit_blocks(tbl, page_size) if early_exit else (tbl, page_size)
+    mcl = mcl.clamp(max=s_prior)  # a padded row at or past the rung must not run the exit's loop past the window
     nb = k_cache.shape[0] // block_len
     out = wrap_nki(gqa_decode256_kernel)[platform.nki_grid()](
         q=qr, k=kr, v=vr, k_cache=k_cache.reshape(nb, block_len, D), v_cache=v_cache.reshape(nb, block_len, D), mask=mask,
