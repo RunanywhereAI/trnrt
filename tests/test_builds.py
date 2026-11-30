@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import inspect
+import json
 import logging
 import os
 import subprocess
@@ -202,6 +203,41 @@ def test_the_kda_routes_of_each_build():
             "throughput": True,
             "qwen38": False,
         }, f
+
+
+def _ckpt(tmp_path, arch):
+    d = tmp_path / arch
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps({"architectures": [arch]}))
+    return str(d)
+
+
+def test_the_flash_architecture_names_are_the_models():
+    from trnrt.models import glm5_next
+
+    assert tuple(glm5_next.ARCHITECTURES) == cli.FLASH_ARCHITECTURES
+
+
+def test_a_model_runs_only_its_own_builds_on_a_neuroncore(tmp_path):
+    """A family's model under a GLM-5.3-Flash build is refused at once, naming its own build (it was refused deep in
+    EngineConfig: "dsa_row_classes: B 16 is not a decode bucket"); a family build under GLM-5.3-Flash too; a family
+    with no build yet says so. On a CPU nothing is checked: the device routes are off there."""
+    qwen, flash = (
+        _ckpt(tmp_path, "Qwen3_5ForConditionalGeneration"),
+        _ckpt(tmp_path, "Glm5NextForConditionalGeneration"),
+    )
+    glm53 = _ckpt(tmp_path, "GlmMoeDsaForCausalLM")
+    for build in ("balanced", "throughput", "latency"):
+        with pytest.raises(SystemExit, match="--preset qwen38"):
+            cli.engine_config(["--model", qwen, "--preset", build])
+        assert cli.build_refusal(flash, build, "neuron") is None
+    assert cli.engine_config(["--model", qwen, "--preset", "qwen38"]).tp == 8
+    with pytest.raises(SystemExit, match="qwen3_5 family's build"):
+        cli.engine_config(["--model", flash, "--preset", "qwen38"])
+    with pytest.raises(SystemExit, match="no device build yet"):
+        cli.engine_config(["--model", glm53, "--preset", "balanced"])
+    assert cli.build_refusal(qwen, "balanced", "cpu") is None
+    assert cli.build_refusal("zai-org/GLM-5.3-Flash", "qwen38", "neuron") is None  # a Hub id: checked by the engine
 
 
 def test_a_family_build_runs_none_of_glm_flashs_kernel_routes():

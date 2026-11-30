@@ -21,6 +21,7 @@ contiguous free host memory for the runtime, and every rank able to run on its N
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import signal
@@ -257,6 +258,49 @@ BUILD_FIELDS: dict[str, dict] = {
         "dsa_rowsplit_layout": "",
     },
 }
+
+
+# The builds of the other model families (models/families.py, by module): a family's model runs only its own build on a
+# NeuronCore, since latency, balanced and throughput carry GLM-5.3-Flash's device kernel routes (BUILD_FIELDS) and the
+# latency build its MTP head. A family with no entry has no device build yet.
+FAMILY_BUILDS: dict[str, tuple[str, ...]] = {"qwen3_5": ("qwen38",)}
+# GLM-5.3-Flash's architecture names, as models/glm5_next.py ARCHITECTURES (tests/test_builds.py pins them equal). Kept as
+# strings here so that checking a GLM-5.3-Flash checkpoint imports no model module before the engine does.
+FLASH_ARCHITECTURES = ("Glm5NextForConditionalGeneration",)
+
+
+def build_refusal(model: str, build: str, device: str) -> str | None:
+    """Why `build` cannot run the checkpoint `model` on a NeuronCore, or None. A family's model runs only its family's
+    build (FAMILY_BUILDS), and a family build runs only its family; GLM-5.3-Flash runs its own three. Without this a
+    Qwen engine under balanced was refused at start with "dsa_row_classes: B 16 is not a decode bucket", which names
+    none of that. Read from a local checkpoint's config.json; a Hub id, or a directory without one, is not checked here
+    (the engine reads it later). On a CPU the routes are off (CPU_OFF_FIELDS), so nothing is checked."""
+    if device != "neuron":
+        return None
+    try:
+        with open(os.path.join(model, "config.json")) as f:
+            arch = (json.load(f).get("architectures") or [None])[0]
+    except (OSError, ValueError, AttributeError):
+        return None
+    owner = {b: m for m, bs in FAMILY_BUILDS.items() for b in bs}
+    if arch in FLASH_ARCHITECTURES:
+        return (
+            f"--preset {build} is the {owner[build]} family's build; {arch} runs latency, balanced or throughput"
+            if (build in owner)
+            else None
+        )
+    from .models import families  # imports nothing; a family's own module is not imported here
+
+    fam = families.family(arch)
+    if fam is None:
+        return None  # an architecture no family serves: the loader says so
+    mine = FAMILY_BUILDS.get(fam.module, ())
+    if build in mine:
+        return None
+    routes = "GLM-5.3-Flash's device kernel routes (DSA row classes, KDA and mHC forms, MTP)"
+    if mine:
+        return f"{arch} runs its own build, --preset {' or '.join(mine)}; the {build} build carries {routes}"
+    return f"{arch} ({fam.module}) has no device build yet; the {build} build carries {routes}"
 
 
 # The DSA row classes and form W are the device selection kernel's layout: the runner orders a batch into the classes'
@@ -738,6 +782,9 @@ def engine_config(argv: list[str], core_base: int = 0):
     from .config import EngineConfig
 
     a = parse_engine_args(argv)
+    why = build_refusal(a.model, a.preset, a.device)
+    if why:
+        raise SystemExit(f"trnrt: {why}")
     return EngineConfig(
         model_path=a.model,
         model_revision=a.revision,
