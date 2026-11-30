@@ -465,7 +465,9 @@ def test_capture_marks_and_conditional_tests_after_a_repeat_are_walked():
 
     assert _search_cost(r"(\w+)@") == (None, 2)
     assert _search_cost(r"\w+(?:)@") == (None, 1)
-    assert _search_cost(r"\w+(?=)@") == (None, 2) and _search_cost(r"\w+(?=a)@") == (None, 3)
+    # a lookaround's check is two steps: 200 of them took 405 times as long as \w+@, about two units each
+    assert _search_cost(r"\w+(?=)@") == (None, 3) and _search_cost(r"\w+(?=a)@") == (None, 4)
+    assert _search_cost(r"\w+" + "(?=)" * 7 + "@") == (None, 15) and _search_cost(r"\w+" + "(?=)" * 8 + "@")[0]
     for pattern in (r"\w+" + "()" * 64 + "@", "()" + r"\w+" + "(?(1)|)" * 100 + "@", r"\w+" + "(?=)" * 200 + "@"):
         why, cost = _search_cost(pattern)
         assert cost > MAX_STOP_REGEX_COST and (why or "").startswith("it can take"), (pattern, why)

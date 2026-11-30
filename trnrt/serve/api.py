@@ -1245,7 +1245,7 @@ def _search_cost(pattern: str) -> tuple[str | None, int]:
             if op is c.SUBPATTERN:
                 n += steps(av[3]) + (2 if av[0] is not None else 0)
             elif op in (c.ASSERT, c.ASSERT_NOT):
-                n += 1 + steps(av[1])  # the check itself, then its part: (?=) is a step too
+                n += 2 + steps(av[1])  # the check itself (two steps, as in scan), then its part
             elif op is c.ATOMIC_GROUP:
                 n += steps(av)
             elif op in (c.MAX_REPEAT, c.MIN_REPEAT, c.POSSESSIVE_REPEAT):
@@ -1291,9 +1291,9 @@ def _search_cost(pattern: str) -> tuple[str | None, int]:
                         "repeat around it tries; a lookaround must match one way, at one length"
                     )
                 scan(av[1], [])
-                # it takes no character, so a repeat before it does not end; the check itself is a step, its part
-                # empty or not: \w+ then 200 of (?=) then @ took 405 times as long as \w+@ over 2048 characters
-                live = walked(live, 1 + steps(av[1]))
+                # it takes no character, so a repeat before it does not end. The check itself costs two steps, its
+                # part empty or not: \w+ then 200 of (?=) then @ took 405 times as long as \w+@ over 2048 characters
+                live = walked(live, 2 + steps(av[1]))
             elif op is c.ATOMIC_GROUP:
                 live = scan(av, live)  # it gives nothing back, but a repeat before it runs it again
             elif op is c.BRANCH:
