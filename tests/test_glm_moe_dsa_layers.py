@@ -217,6 +217,32 @@ def test_interleaved_rope_is_transformers():
     torch.testing.assert_close(mla_rope.rope_interleaved(k, cos, sin), ke, atol=0, rtol=0)
 
 
+def test_rope_rows_in_rope_order_rotate_to_the_interleaved_values_exactly():
+    """The model stores every rope block's weight rows evens first (mla_rope.permute_rope_rows) and rotates with
+    contiguous halves (rope_halves), which compiles on trn2 where the stride-2 slices of rope_interleaved over the
+    indexer query's head axis did not. The outputs are bit-identical to rope_interleaved of the original rows, for a
+    weight whose rope block sits inside each head's rows (q_b: nope rows, then rope rows) and moves with its scales."""
+    g = torch.Generator().manual_seed(11)
+    nh, dn, dr, K = 3, 8, 16, 24
+    w = torch.randn(nh * (dn + dr), K, generator=g)
+    s = torch.rand(nh * (dn + dr), 2, generator=g)  # per-row scales follow their rows
+    x = torch.randn(5, K, generator=g)
+    cos, sin = mla_rope.rope_tables(torch.arange(5), dr, 10000.0, torch.float32)
+    wp, sp = mla_rope.permute_rope_rows(w, s, dn + dr, dn, dr)
+    q, qp = (x @ w.T).view(5, nh, dn + dr), (x @ wp.T).view(5, nh, dn + dr)
+    want = mla_rope.rope_interleaved(q[..., dn:], cos.unsqueeze(1), sin.unsqueeze(1))
+    torch.testing.assert_close(
+        mla_rope.rope_halves(qp[..., dn:], cos.unsqueeze(1), sin.unsqueeze(1)), want, atol=0, rtol=0
+    )
+    torch.testing.assert_close(qp[..., :dn], q[..., :dn], atol=0, rtol=0)  # the nope rows did not move
+    # rows and their scales moved by one index: each head's rope rows evens first, written out here independently
+    idx = torch.arange(nh * (dn + dr))
+    for h in range(nh):
+        b = h * (dn + dr) + dn
+        idx[b : b + dr] = b + torch.cat([torch.arange(0, dr, 2), torch.arange(1, dr, 2)])
+    assert torch.equal(wp, w[idx]) and torch.equal(sp, s[idx]) and not torch.equal(sp, s)
+
+
 @pytest.mark.parametrize("groups", [[[0], [1], [2], [3], [4], [5]], [[0, 1], [2, 3], [4, 5]], [[0, 1, 2, 3, 4, 5]]])
 def test_layer_graphs_carry_the_selection_through_the_scratch(ref_dir, groups):
     """The runner traces runs of layers as separate graphs (models/plain.py group_fn: each layer a flat view of its
