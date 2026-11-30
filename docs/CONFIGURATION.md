@@ -35,7 +35,7 @@ kernel forms:
 | Build | Model | Engine | Decode | Running (seats) | Page buckets | KV per rank | Host cache per rank |
 |---|---|---|---|---|---|---|---|
 | `--preset qwen38` | Qwen3.8-27B | tp 8 (8 engines a box: `serve --engines 8`), 262,144-token context, bf16 KV | plain decode, buckets 1,2,4,8 | 8 (16) | 128,512,1024 | 8 GiB | 4 GiB |
-| `--preset glm53` | GLM-5.3 | tp 64 (one engine a box: `serve --engines 1`), 131,072-token context, FP8 KV, experts expert-parallel (`TRNRT_GLM_MOE_EP=1`, set by the build) | plain decode, buckets 1,2,4,8,16 | 16 (16) | 64,256,512 | 3 GiB | none (no recurrent state) |
+| `--preset glm53` | GLM-5.3 | tp 64 (one engine a box: `serve --engines 1`), 4,096-token context (what its indexer's device selection holds today), FP8 KV, experts expert-parallel (`TRNRT_GLM_MOE_EP=1`, set by the build) | plain decode, buckets 1,2,4,8,16 | 16 (16) | 16 | 3 GiB | none (no recurrent state) |
 
 ## Arguments
 
