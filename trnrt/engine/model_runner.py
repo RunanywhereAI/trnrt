@@ -500,6 +500,18 @@ class ModelRunner:
         # answered with NaN that reached the chunk's live rows: on trn2 every continued chunk with padding rows came back
         # NaN. At the chunk's first position it sees what the chunk's first live row sees. Host only: no graph changes.
         self.pad_at_chunk_start = bool(getattr(model, "PAD_AT_CHUNK_START", False))
+        # Per-token ids the host computes for every row of a call: a model's `host_ids` (DeepSeek-V4.1-Flash's Engram
+        # n-gram table rows, models/dsv41_engram.py EngramHostIds), whose hash needs exact 64-bit integer products, XOR
+        # and modulo that a device's integer arithmetic does not give. Every decode and prefill call then carries them as
+        # its graph's ngram_ids argument [rows, host_ids.width] int64, zeros for padding rows. They read every input
+        # token, the newest included, so the engine steps such a model without overlap (engine.py LLMEngine.step). None
+        # (GLM-5.3-Flash and the other families): no such argument, every call as before.
+        self.host_ids = getattr(model, "host_ids", None)
+        self._ngram_arg = ({n: list(inspect.signature(getattr(model, f)).parameters).index("ngram_ids")
+                            for n, f in (("decode", "forward_decode"), ("prefill", "forward_prefill"))}
+                           if self.host_ids is not None else {})
+        if self.host_ids is not None and ecfg.spec_method:
+            raise ValueError("host-computed ids need every input token on the host; a speculative step's are on the device")
         self.rc = rowclass_init(self, ecfg)  # the DSA selection's static row classes: the runner's side (file end)
         # A prefill chunk's MTP pass fills the draft layer's KV over the chunk: in one call of the chunk's bucket, or, with
         # mtp_fill_rows, in calls of at most that many rows over the same hidden states (spec_after_prefill). The pass's
@@ -746,6 +758,21 @@ class ModelRunner:
             rows = np.asarray(rows, np.int64)
         return args + [None] * (i - len(args)) + [rows]
 
+    def _with_ngram(self, name: str, args: list, spans, n: int) -> list:
+        """args plus the ngram_ids argument of a model with host ids (__init__): the rows of the (tokens, start, end) spans
+        in order from row 0, zeros for the padding rows after them; args unchanged without host ids."""
+        h = self.host_ids
+        if h is None:
+            return args
+        out = np.zeros((n, h.width), np.int64)
+        if spans:
+            rows = h.rows_many(spans)
+            out[: rows.shape[0]] = rows
+        i = self._ngram_arg[name]
+        if len(args) > i:
+            raise RuntimeError(f"{name}: {len(args)} arguments already, ngram_ids is argument {i}")
+        return args + [None] * (i - len(args)) + [out]
+
     def _dev(self, a, slot=None):
         """slot: (key, pool slot, argument position...) of a pooled call (engine/iopool.py): a host array goes to that
         slot's fixed device buffer instead of a new tensor."""
@@ -873,13 +900,14 @@ class ModelRunner:
                             *self._sampling([None] * B), BOARD, np.full(B, -1, np.int64),
                             np.full(B, self.scratch_slot, np.int64)]
                     base = args
-                    args = self._with_state("decode", args, [0] * B)  # the scratch row
+                    args = self._with_ngram("decode", self._with_state("decode", args, [0] * B), [], B)  # the scratch row
                     for _ in range(self._pool_warm_reps("decode") if plain and B in self.plain_buckets and P in self.page_buckets else 0):
                         self._exec("decode", ("decode", B, P), args)
                     # the host-input variants (--structured-outputs, --penalties): the plain decode's family only, since a
                     # request that needs them never speculates (engine.py _dyn_want_plain)
                     for tag in variants if plain and B in self.plain_buckets and P in self.page_buckets else ():
                         g = self._with_state("decode", base + host_inputs.dummy(tag, B, self.mcfg.vocab_size), [0] * B)
+                        g = self._with_ngram("decode", g, [], B)
                         for _ in range(self._pool_warm_reps("decode")):
                             self._exec("decode", ("decode", B, P, *tag), g)
                     if spec_q and B in self.spec_buckets and P in self.spec_page_buckets:
@@ -900,13 +928,13 @@ class ModelRunner:
                             self.pad_slots(C), np.zeros(1, np.int64), *self._sampling([None]), BOARD,
                             np.full(1, self.scratch_slot, np.int64)]
                     base = args
-                    args = self._with_state("prefill", args, self._prefill_state(0, C))
+                    args = self._with_ngram("prefill", self._with_state("prefill", args, self._prefill_state(0, C)), [], C)
                     self._exec("prefill", ("prefill", C, P), args)
                     if self._mtp is not None:
                         self._warm_after_prefill(C, P)
                     for tag in variants:  # only the post graph differs (one per C); every (C, P) key is warmed
-                        g = self._with_state("prefill", base + host_inputs.dummy(tag, 1, self.mcfg.vocab_size),
-                                             self._prefill_state(0, C))
+                        g = self._with_ngram("prefill", self._with_state("prefill", base + host_inputs.dummy(
+                            tag, 1, self.mcfg.vocab_size), self._prefill_state(0, C)), [], C)
                         self._exec("prefill", ("prefill", C, P, *tag), g)
             for n in self.copy_buckets if self.state is not None and self.state.num_ckpt_rows else ():
                 z = np.zeros(n, np.int64)
@@ -1071,6 +1099,7 @@ class ModelRunner:
             for b, s in enumerate(seqs):
                 srow[b] = self.state.row(s.req)
             args = self._with_state("decode", args, srow)
+        args = self._with_ngram("decode", args, [(s.req.token_ids, s.start, s.start + 1) for s in seqs], B)
         out = self._exec("decode", ("decode", B, P, *tag), args)
         v = out[:n]
         self.launch_bound.alias(v, out)  # the engine reads v back: it marks out's execution done (LaunchBound)
@@ -1109,6 +1138,7 @@ class ModelRunner:
             if s.mid is not None:
                 srow[1], srow[2] = s.mid[1], s.mid[0]
             args = self._with_state("prefill", args, srow)
+        args = self._with_ngram("prefill", args, [(r.token_ids, s.start, s.end)], C)
         return self._exec("prefill", ("prefill", C, P, *tag), args)
 
     # -- speculative steps under overlap scheduling (engine/spec_async.py) ----------------

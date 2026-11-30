@@ -619,6 +619,10 @@ class LLMEngine:
         Step N+1 is scheduled and launched before step N's tokens are read, so host scheduling hides behind device
         time; its inputs come from the on-device token board. A step that must preempt (the scheduler raises NeedSync)
         reads the step in flight back first and schedules again on the next call.
+
+        A model whose calls carry host-computed ids (ModelRunner.host_ids: DeepSeek-V4.1-Flash's Engram rows, hashed from
+        every input token) is stepped without overlap: each step is read back before the next is scheduled, so every
+        input token is on the host when its ids are computed. Every other model overlaps as above.
         """
         t = time.perf_counter()
         self.last_step = StepStats()
@@ -642,6 +646,8 @@ class LLMEngine:
                 finished = self._drain()  # read step N while the device runs step N+1
                 self._inflight = (plan, launches)
                 self.scheduler.in_flight = True
+                if getattr(self.runner, "host_ids", None) is not None:
+                    finished += self._drain()  # no overlap: read back before the next step is scheduled
         self.last_step.seconds = time.perf_counter() - t
         return flipped + finished
 
