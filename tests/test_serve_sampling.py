@@ -456,15 +456,17 @@ def test_a_capturing_group_in_a_repeat_costs_its_marks():
 
 
 def test_capture_marks_and_conditional_tests_after_a_repeat_are_walked():
-    """A capturing group's marks and a conditional group's test are steps the matcher takes again at every character
-    a repeat before them gives back, even when they take no character. Over 2048 characters of "a" (CPython 3.13, one
-    Apple M3 Max core), \\w+ then 64 empty groups then @ took 51 times as long as \\w+@, and () then \\w+ then 100 of
-    (?(1)|) then @ 49 times; both were priced 1, as \\w+@ is. A non-capturing group takes no step."""
+    """A capturing group's marks, a conditional group's test and a lookaround's check are steps the matcher takes again
+    at every character a repeat before them gives back, even when they take no character. Over 2048 characters of "a"
+    (CPython 3.13, one Apple M3 Max core), \\w+ then 64 empty groups then @ took 51 times as long as \\w+@, () then \\w+
+    then 100 of (?(1)|) then @ 49 times, and \\w+ then 200 of (?=) then @ 405 times; all three were priced 1, as \\w+@
+    is. A non-capturing group takes no step."""
     from trnrt.serve.api import MAX_STOP_REGEX_COST, _search_cost
 
     assert _search_cost(r"(\w+)@") == (None, 2)
     assert _search_cost(r"\w+(?:)@") == (None, 1)
-    for pattern in (r"\w+" + "()" * 64 + "@", "()" + r"\w+" + "(?(1)|)" * 100 + "@"):
+    assert _search_cost(r"\w+(?=)@") == (None, 2) and _search_cost(r"\w+(?=a)@") == (None, 3)
+    for pattern in (r"\w+" + "()" * 64 + "@", "()" + r"\w+" + "(?(1)|)" * 100 + "@", r"\w+" + "(?=)" * 200 + "@"):
         why, cost = _search_cost(pattern)
         assert cost > MAX_STOP_REGEX_COST and (why or "").startswith("it can take"), (pattern, why)
     assert _search_cost(r"\w+" + "()" * 7 + "@") == (None, 15)

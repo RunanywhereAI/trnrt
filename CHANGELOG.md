@@ -13,8 +13,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
   match more than one way or length, an optional or exactly counted empty part, an alternation or an optional part
   that can itself match the empty text), and one whose quadratic time has too large a factor (16 times a single
   repeat's for a pattern, 32 for a request's patterns together, counted once for each of its `n` choices, which each
-  search every pattern; a capturing group's marks and a conditional group's test after a repeat count toward it, as
-  the matcher runs them again at every character the repeat gives back). Some patterns 0.2.0 admitted are now refused with 400, among them `.*` followed by more
+  search every pattern; a capturing group's marks, a conditional group's test and a lookaround's check after a
+  repeat count toward it, as the matcher runs them again at every character the repeat gives back). Some patterns 0.2.0 admitted are now refused with 400, among them `.*` followed by more
   than about 15 characters, and a lookahead that can match more than one length, such as `\.(?=\s|$)`; a request of
   more than 32 choices now takes no `stop_regex`. Measured on the host alone (CPython 3.13 on one Apple M3 Max core;
   no Neuron SDK or model precision is involved), a search over 2048 characters took, across runs: 13 to 21 ms for
