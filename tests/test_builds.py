@@ -156,10 +156,38 @@ EXPECTED = {
         "host_cache_save_once": False,
         "pool_ascending": False,
     },
+    # DeepSeek-V4.1-Flash: one engine of the box at tp 64, 4,096 tokens of context in 32-token pages, 1,024-token
+    # prefill chunks, bf16 KV, a state checkpoint per seat, no host tier
+    "dsv41": {
+        **COMMON,
+        "tp": 64,
+        "page_size": 32,
+        "max_model_len": 4096,
+        "kv_cache_dtype": "auto",
+        "max_prefill_tokens": 1024,
+        "prefill_token_buckets": (1024,),
+        "prefill_page_buckets": (128,),
+        "max_num_seqs": 16,
+        "max_running": 16,
+        "decode_batch_buckets": (1, 2, 4, 8, 16),
+        "page_buckets": (128,),
+        "kv_cache_gb": 1.0,
+        "state_checkpoints": 16,
+        "state_seats": 16,
+        "state_spec_seats": None,
+        "spec_method": None,
+        "spec_max_batch": 0,
+        "plain_decode": True,
+        "host_cache_gb": 0.0,
+        "host_cache_ckpt_frac": 0.5,
+        "host_cache_batch": False,
+        "host_cache_save_once": False,
+        "pool_ascending": False,
+    },
 }
 # The recurrent-state pool's rows: the scratch row, the seats' rows (1 + spec_k for a seat that speculates), the
 # checkpoint rows and the zero row.
-STATE_ROWS = {"latency": 34, "balanced": 50, "throughput": 50, "qwen38": 26, "glm53": 18}
+STATE_ROWS = {"latency": 34, "balanced": 50, "throughput": 50, "qwen38": 26, "glm53": 18, "dsv41": 34}
 
 
 @pytest.fixture(autouse=True)
@@ -176,7 +204,7 @@ def _diff(a: EngineConfig, b: EngineConfig) -> dict:
 
 
 def test_the_builds_are_glm_flashs_three_and_one_per_family():
-    assert sorted(cli.PRESETS) == ["balanced", "glm53", "latency", "qwen38", "throughput"]
+    assert sorted(cli.PRESETS) == ["balanced", "dsv41", "glm53", "latency", "qwen38", "throughput"]
     assert sorted(cli.BUILD_FIELDS) == sorted(cli.PRESETS)
     assert cli.DEFAULT_PRESET == "balanced"
 
@@ -221,6 +249,7 @@ def test_the_kda_routes_of_each_build():
         "throughput": False,
         "qwen38": False,
         "glm53": False,
+        "dsv41": False,
     }
     for f in ("mhc_seam", "shell_mix_row_split", "state_ckpt_mid_export"):
         assert {n: cli.BUILD_FIELDS[n][f] for n in cli.PRESETS} == {
@@ -229,6 +258,7 @@ def test_the_kda_routes_of_each_build():
             "throughput": True,
             "qwen38": False,
             "glm53": False,
+            "dsv41": False,
         }, f
 
 
@@ -245,7 +275,7 @@ def test_the_flash_architecture_names_are_the_models():
     assert tuple(glm5_next.ARCHITECTURES) == cli.FLASH_ARCHITECTURES
 
 
-def test_a_model_runs_only_its_own_builds_on_a_neuroncore(tmp_path):
+def test_a_model_runs_only_its_own_builds_on_a_neuroncore(tmp_path, monkeypatch):
     """A family's model under a GLM-5.3-Flash build is refused at once, naming its own build (it was refused deep in
     EngineConfig: "dsa_row_classes: B 16 is not a decode bucket"); a family build under GLM-5.3-Flash too; a family
     with no build yet says so. On a CPU nothing is checked: the device routes are off there."""
@@ -265,6 +295,15 @@ def test_a_model_runs_only_its_own_builds_on_a_neuroncore(tmp_path):
     with pytest.raises(SystemExit, match="--preset glm53"):
         cli.engine_config(["--model", glm53, "--preset", "balanced"])
     assert cli.build_refusal(glm53, "glm53", "neuron") is None
+    with pytest.raises(SystemExit, match="--preset dsv41"):
+        cli.engine_config(["--model", dsv41, "--preset", "balanced"])
+    assert cli.build_refusal(dsv41, "dsv41", "neuron") is None
+    with pytest.raises(SystemExit, match="deepseek_v41 family's build"):
+        cli.engine_config(["--model", flash, "--preset", "dsv41"])
+    with pytest.raises(SystemExit, match="--preset dsv41"):
+        cli.engine_config(["--model", dsv41, "--preset", "glm53"])
+    # a family without an entry has no device build yet, and says so
+    monkeypatch.delitem(cli.FAMILY_BUILDS, "deepseek_v41")
     with pytest.raises(SystemExit, match="no device build yet"):
         cli.engine_config(["--model", dsv41, "--preset", "balanced"])
     assert cli.build_refusal(qwen, "balanced", "cpu") is None
@@ -314,6 +353,7 @@ def test_the_decode_families_of_each_build():
         "throughput": ((16, 24), (16, 24)),
         "qwen38": ((1, 2, 4, 8), (1, 2, 4, 8)),
         "glm53": ((1, 2, 4, 8, 16), (1, 2, 4, 8, 16)),
+        "dsv41": ((1, 2, 4, 8, 16), (1, 2, 4, 8, 16)),
     }
 
 
@@ -535,6 +575,7 @@ def test_the_docs_document_the_builds():
         "--preset throughput",
         "--preset qwen38",
         "--preset glm53",
+        "--preset dsv41",
         "--preset auto",
         "--users",
         "--max-running",

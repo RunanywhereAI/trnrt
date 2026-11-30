@@ -67,13 +67,15 @@ def plain_rev() -> int:
 
 
 def test_every_build_needs_the_hardware_dge_knob():
-    assert BUILDS == ["balanced", "glm53", "latency", "qwen38", "throughput"]
+    assert BUILDS == ["balanced", "dsv41", "glm53", "latency", "qwen38", "throughput"]
     assert set(cli.PRESET_ENV) == set(BUILDS)
     assert all(cli.PRESET_ENV[p]["TRNRT_DMA_HW"] == "1" for p in BUILDS)
-    # GLM-5.3's experts expert-parallel, a model-import switch (models/glm_moe_dsa.py MOE_EP); no other build has one
+    # GLM-5.3's experts expert-parallel, a model-import switch (models/glm_moe_dsa.py MOE_EP), and DeepSeek-V4.1-Flash
+    # without the released activation roundings (read when a rank builds the model); no other build has one
     assert {
         p: set(cli.PRESET_ENV[p]) - {"TRNRT_DMA_HW"} for p in BUILDS if set(cli.PRESET_ENV[p]) != {"TRNRT_DMA_HW"}
-    } == {"glm53": {"TRNRT_GLM_MOE_EP"}}
+    } == {"glm53": {"TRNRT_GLM_MOE_EP"}, "dsv41": {"TRNRT_DSV41_QUANTIZE"}}
+    assert cli.PRESET_ENV["dsv41"]["TRNRT_DSV41_QUANTIZE"] == "0"
 
 
 @pytest.mark.parametrize(

@@ -204,6 +204,35 @@ PRESETS["glm53"] = {
     "host_cache_save_once": False,
     "pool_ascending": False,
 }
+# dsv41: DeepSeek-V4.1-Flash (models/dsv41_engine.py), the shapes of its first device check: one engine of the box at tp
+# 64, a 4,096-token context (one page bucket of 128 pages of 32 tokens; a page holds whole compressed groups of either
+# ratio), 1,024-token prefill chunks, decode buckets 1-16. Its KV cache is bf16 (the model refuses an FP8 one): the
+# compressed keys of its key sources, 1,600 elements a token at the released config, replicated on every rank, so
+# 1 GiB a rank holds ~335K tokens, far past 16 seats x 4,096. Its window rings and open compressor groups are
+# recurrent state rows (~5 MiB a row at the released config: 40 layers x a 128-token window x 512 bf16), so prefix
+# hits resume from state checkpoints: one per seat. No host tier: nothing it holds needs one at this context.
+PRESETS["dsv41"] = {
+    **_NO_SPEC,
+    "tp": 64,
+    "max_model_len": 4096,
+    "page_size": 32,
+    "kv_cache_dtype": "auto",
+    "kv_cache_gb": 1.0,
+    "max_prefill_tokens": 1024,
+    "prefill_buckets": (1024,),
+    "max_num_seqs": 16,
+    "max_running": 16,
+    "decode_buckets": (1, 2, 4, 8, 16),
+    "page_buckets": (128,),
+    "prefill_page_buckets": (128,),
+    "state_checkpoints": 16,
+    "state_seats": 16,
+    "host_cache_gb": 0.0,
+    "host_cache_ckpt_frac": 0.5,
+    "host_cache_batch": False,
+    "host_cache_save_once": False,
+    "pool_ascending": False,
+}
 # The build with no --preset (and no --users): every argument default below is its value.
 DEFAULT_PRESET = "balanced"
 # auto: the build for the expected users per engine (--users N), by band: (build, fewest users, most users or None).
@@ -307,13 +336,32 @@ BUILD_FIELDS: dict[str, dict] = {
         "dsa_row_classes_cw": False,
         "dsa_rowsplit_layout": "",
     },
+    "dsv41": {
+        "kda_shell": False,
+        "mhc_seam": False,
+        "shell_mix_row_split": False,
+        "state_ckpt_mid_export": False,
+        "dsa_topk_rowsplit_big": False,
+        "dsa_cp_fail_trip": False,
+        "dsa_cp_fail_attn_trip": False,
+        "dsa_slots_pipe_rows": 0,
+        "sp_gather_direct": False,
+        "dsa_drop_unread_o_dec": False,
+        "dsa_row_classes": "",
+        "dsa_row_classes_cw": False,
+        "dsa_rowsplit_layout": "",
+    },
 }
 
 
 # The builds of the other model families (models/families.py, by module): a family's model runs only its own build on a
 # NeuronCore, since latency, balanced and throughput carry GLM-5.3-Flash's device kernel routes (BUILD_FIELDS) and the
 # latency build its MTP head. A family with no entry has no device build yet.
-FAMILY_BUILDS: dict[str, tuple[str, ...]] = {"qwen3_5": ("qwen38",), "glm_moe_dsa": ("glm53",)}
+FAMILY_BUILDS: dict[str, tuple[str, ...]] = {
+    "qwen3_5": ("qwen38",),
+    "glm_moe_dsa": ("glm53",),
+    "deepseek_v41": ("dsv41",),
+}
 # GLM-5.3-Flash's architecture names, as models/glm5_next.py ARCHITECTURES (tests/test_builds.py pins them equal). Kept as
 # strings here so that checking a GLM-5.3-Flash checkpoint imports no model module before the engine does.
 FLASH_ARCHITECTURES = ("Glm5NextForConditionalGeneration",)
@@ -381,6 +429,11 @@ def build_fields(build: str, device: str = "neuron") -> dict:
 # that folds shell.REV folds it at import. Every build runs with it.
 PRESET_ENV: dict[str, dict[str, str]] = {name: {"TRNRT_DMA_HW": "1"} for name in PRESETS}
 PRESET_ENV["glm53"]["TRNRT_GLM_MOE_EP"] = "1"  # its experts expert-parallel (models/glm_moe_dsa.py MOE_EP)
+# DeepSeek-V4.1-Flash without the released activation roundings (models/dsv41_engine.py, read when each rank builds the
+# model). They have never run on a device: they put copysign and float8_e4m3fn casts at e4m3fn's 448 into the graphs
+# (trn2's e4m3 tops out at 240), and at tp 64 the model refuses them outright, since its expert slices are not whole
+# blocks of 32 there. The device form this port follows was measured without them.
+PRESET_ENV["dsv41"]["TRNRT_DSV41_QUANTIZE"] = "0"
 _warned: set[str] = set()
 
 
