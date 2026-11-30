@@ -1189,6 +1189,16 @@ class ModelRunner:
         args = [ids, pos, table, slot, last, *self._sampling([r if s.sample else None]), BOARD, write]
         extra, tag = self._host_extras([r if s.sample else None])
         args += extra  # only the post graph takes them (_piecewise)
+        span = r.prompt_logprob_rows
+        if span is not None and s.start < span[1] and s.end > span[0]:  # prompt logprobs: row i scores the next token
+            if extra:
+                raise RuntimeError(f"request {r.rid}: prompt logprobs are not scored beside a token mask or penalties")
+            targets = np.zeros(C, np.int64)
+            nxt = r.token_ids[s.start + 1 : s.end + 1]
+            targets[: len(nxt)] = nxt
+            i = list(inspect.signature(self.model.forward_prefill).parameters).index("plp_targets")
+            args += [None] * (i - len(args)) + [targets]
+            tag = (*tag, "plp")  # its own graph: the post graph with plp_targets (plain.py PlainDecoder._scored)
         if self.state is not None:
             # [row, ckpt_row, k]: an in-chunk checkpoint copies the state after k of the chunk's tokens into ckpt_row;
             # none: the scratch row receives the chunk's end, k = C.
