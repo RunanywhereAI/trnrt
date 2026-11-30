@@ -19,6 +19,17 @@ What the wrapper does:
     each produced by a real transpose on the tensor engine (nc_transpose), not a layout-only view of its producer.
   - the cache [pages x page, 1, 256] viewed as blocks [pages, page, 256] (one KV head a rank: the same bytes); the table
     [B, P] int32; positions [B, 1]; the active mask [1, B, H, 1] of ones (uint8).
+  - max_context_len = the longest row's context (positions.max() + 1): attention_tkg's flash-tile loop (8K-token tiles)
+    then stops after the tiles holding it, its last tile placed right after them with the active slot at its end. So a
+    step costs its longest row's context in 8K tiles, not the rung's: the qwen38 rungs are 32K / 128K / 256K, and the
+    AgentX replay put P90 at the 256K rung's B2 step (dev/scratch/prefill-sim/qsim.py). Every row stays exact: tiles past
+    a shorter row's position are masked for it (j < pos), as without the exit.
+  - With the exit, the cache goes in as 64-token blocks (EXIT_BLOCK) and the table as [B, 4P] (page p -> 4p .. 4p + 3),
+    the same bytes. Why: at page 256 with 8K flash tiles, attention_tkg cuts each block to 64 tokens itself
+    (resize_cache_block_len_for_attention_tkg_kernel), and its block-table loader (_load_and_reshape_active_blk_table)
+    applies the exit's runtime tile offset only when it does not cut: on the cut path every tile reloads the first
+    tile's blocks. nki.simulate and trn2 both showed it (a row at 14,468 of a 32K rung: 9.8e-2 of the largest output off,
+    bitwise right without the exit). Handing it 64-token blocks gives the uncut path, whose offset is applied.
 Contract of `attend`: q [B, H, 256] after RoPE and unscaled; k, v [B, 256] this step's key and value (already in the cache
 at position pos); the layer's caches; table [B, P]; positions [B]. Returns [B, H, 256].
 
@@ -30,6 +41,14 @@ from __future__ import annotations
 import torch
 
 D = 256
+EXIT_BLOCK = 64  # the block length attention_tkg cuts a 256-token page to at 8K flash tiles: passed in uncut (see above)
+EXIT_MAX_ROWS = 4  # trn2 (DEV1-MCL-C3): at B 8 the exit's loop fails neuronx-cc 2.27 at every rung (NCC_IGCA103, a skipping
+#                   DMA defined inside the loop cannot spill); B 1 / 2 / 4 compiled and were bitwise the rung-wide form
+EXIT_MIN_PRIOR = 65536  # trn2 (DEV1-MCL-C2): on the 32K rung the exit saves at most one 8K tile a program, and at B 4 with a row
+#                         past 16K it cost 0.53 ms a call against 0.45 rung-wide; on the 128K / 256K rungs it cut 0.52 -> 0.23
+#                         (B 1), 1.28 -> 0.87 (B 2, longest row 117,451 of 256K) and 2.50 -> 1.59 ms (B 4)
+EXIT_ALIGN = 2 * 8192  # the early exit needs each program's prior to be whole 8K flash tiles (attention_tkg asserts it); at LNC 2
+#                        the prior is split over two programs, so the window must be a multiple of 16K (every qwen38 rung is)
 NKILIB_COMPILER = "2.27.5334.0+f702b353"  # neuronx-cc whose bundled nkilib this route was written against
 
 
@@ -59,11 +78,21 @@ def emulate(q, k_cache, v_cache, table, positions, page_size: int, scale: float)
 
 def prepare(q, k, v, table, positions, scale: float):
     """The kernel's operands from the step's: (q rows [B x H, D] scaled, k rows [B, D], v [B, 1, 1, D], table [B, P]
-    int32, positions [B, 1] fp32, active mask [1, B, H, 1] uint8 ones)."""
+    int32, positions [B, 1] fp32, active mask [1, B, H, 1] uint8 ones, max_context_len [1] int32: the longest row's
+    context, positions.max() + 1)."""
     B, H, _ = q.shape
+    mcl = (positions.max() + 1).reshape(1).to(torch.int32)
     return ((q * scale).reshape(B * H, D).contiguous(), k.reshape(B, D).contiguous(), v.reshape(B, 1, 1, D).contiguous(),
             table.to(torch.int32).contiguous(), positions.reshape(B, 1).to(torch.float32),
-            torch.ones(1, B, H, 1, dtype=torch.uint8, device=q.device))
+            torch.ones(1, B, H, 1, dtype=torch.uint8, device=q.device), mcl)
+
+
+def exit_blocks(table: torch.Tensor, page_size: int) -> tuple[torch.Tensor, int]:
+    """The early exit's block view: table [B, P] int32 of page_size-token pages -> ([B, r P], EXIT_BLOCK), page p becoming
+    blocks r p .. r p + r - 1 (r = page_size / EXIT_BLOCK) of the same cache bytes."""
+    r = page_size // EXIT_BLOCK
+    t = table.unsqueeze(-1) * r + torch.arange(r, dtype=table.dtype, device=table.device)
+    return t.reshape(table.shape[0], -1), EXIT_BLOCK
 
 
 try:  # the Neuron venv; elsewhere (CPU tests, a laptop) there is no kernel to build
@@ -98,11 +127,13 @@ if nki is not None:
         return dst
 
     @nki.jit
-    def gqa_decode256_kernel(q, k, v, k_cache, v_cache, mask, pos, table, B: int, H: int, block_len: int,
-                             s_prior: int, rev: int):
+    def gqa_decode256_kernel(q, k, v, k_cache, v_cache, mask, pos, table, mcl, B: int, H: int, block_len: int,
+                             s_prior: int, rev: int, early_exit: int = 1):
         """attention_tkg, block KV, use_pos_id: q [B H, D] (scaled), k [B, D], v [B, 1, 1, D], caches [blocks,
-        block_len, D], mask [1, B, H, 1] uint8, pos [B, 1] fp32, table [B, P] int32 (s_prior = P x block_len). Returns
-        [B, H, D, 1]. rev: this module's revision and the compiler's version."""
+        block_len, D], mask [1, B, H, 1] uint8, pos [B, 1] fp32, table [B, P] int32 (s_prior = P x block_len), mcl [1]
+        int32 the longest row's context. Returns [B, H, D, 1]. rev: this module's revision and the compiler's version.
+        early_exit 1: the flash-tile loop stops after the tiles holding mcl tokens (max_context_len), so a step costs
+        its longest row's context, not the rung's; 0: every tile of the rung (the first form, kept to time against)."""
         sbm = create_auto_alloc_manager()
         sbm.open_scope(name="gqa-decode256")
         Q = _d_tiled(sbm, q, B * H)
@@ -113,7 +144,7 @@ if nki is not None:
                             use_gpsimd_sb2sb=True, qk_in_sb=True, k_out_in_sb=False, out_in_sb=False,
                             enable_fa_s_prior_tiling=True)
         attention_tkg(q=Q, k_active=K, v_active=v, k_prior=k_cache, v_prior=v_cache, mask=mask, out=out, cfg=cfg,
-                      sbm=sbm, rope_pos_ids=pos, active_blocks_table=table)
+                      sbm=sbm, rope_pos_ids=pos, active_blocks_table=table, max_context_len=mcl if early_exit else None)
         sbm.close_scope()
         return out
 else:
@@ -130,7 +161,7 @@ def _rev() -> int:
 REV = _rev()
 
 
-def attend(q, k, v, k_cache, v_cache, table, positions, page_size: int, scale: float) -> torch.Tensor:
+def attend(q, k, v, k_cache, v_cache, table, positions, page_size: int, scale: float, early_exit: bool = True) -> torch.Tensor:
     """The step's attention on the device, in the caller's graph (see the module docstring's contract)."""
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
@@ -142,9 +173,14 @@ def attend(q, k, v, k_cache, v_cache, table, positions, page_size: int, scale: f
         raise RuntimeError(f"gqa_decode256: neuronx-cc {COMPILER}, but this route was checked against the nkilib bundled "
                            f"with {NKILIB_COMPILER}; unset TRNRT_QWEN_ATTN256_DECODE or re-check the kernel")
     B, H, _ = q.shape
-    qr, kr, vr, tbl, pos, mask = prepare(q, k, v, table, positions, scale)
-    nb = k_cache.shape[0] // page_size
+    qr, kr, vr, tbl, pos, mask, mcl = prepare(q, k, v, table, positions, scale)
+    s_prior = table.shape[1] * page_size
+    early_exit = (early_exit and B <= EXIT_MAX_ROWS and s_prior >= EXIT_MIN_PRIOR and s_prior % EXIT_ALIGN == 0
+                  and page_size % EXIT_BLOCK == 0)  # else every tile of the rung
+    tbl, block_len = exit_blocks(tbl, page_size) if early_exit else (tbl, page_size)
+    nb = k_cache.shape[0] // block_len
     out = wrap_nki(gqa_decode256_kernel)[platform.nki_grid()](
-        q=qr, k=kr, v=vr, k_cache=k_cache.reshape(nb, page_size, D), v_cache=v_cache.reshape(nb, page_size, D), mask=mask,
-        pos=pos, table=tbl, B=B, H=H, block_len=page_size, s_prior=table.shape[1] * page_size, rev=REV)
+        q=qr, k=kr, v=vr, k_cache=k_cache.reshape(nb, block_len, D), v_cache=v_cache.reshape(nb, block_len, D), mask=mask,
+        pos=pos, table=tbl, mcl=mcl, B=B, H=H, block_len=block_len, s_prior=s_prior, rev=REV,
+        early_exit=int(early_exit))
     return out.reshape(B, H, D)
