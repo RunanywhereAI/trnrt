@@ -34,7 +34,7 @@ kernel forms:
 
 | Build | Model | Engine | Decode | Running (seats) | Page buckets | KV per rank | Host cache per rank |
 |---|---|---|---|---|---|---|---|
-| `--preset qwen38` | Qwen3.8-27B | tp 8 (8 engines a box: `serve --engines 8`), 262,144-token context, bf16 KV | plain decode, buckets 1,2,4,8 | 8 (16) | 128,512,1024 | 8 GiB | 4 GiB |
+| `--preset qwen38` | Qwen3.8-27B | tp 8 (8 engines a box: `serve --engines 8`), 262,144-token context, bf16 KV, its device kernels (Gated DeltaNet decode, head_dim-256 attention, the fp32 head and vocabulary-parallel sampler; set by the build) | plain decode, buckets 1,2,4,8 | 8 (16) | 128,512,1024 | 10 GiB | 4 GiB |
 | `--preset glm53` | GLM-5.3 | tp 64 (one engine a box: `serve --engines 1`), 4,096-token context (what its indexer's device selection holds today), prefill chunks of at most 1,024 rows, FP8 KV, experts expert-parallel (`TRNRT_GLM_MOE_EP=1`, set by the build) | plain decode, buckets 1,2,4,8,16 | 16 (16) | 16 | 3 GiB | none (no recurrent state) |
 | `--preset dsv41` | DeepSeek-V4.1-Flash | tp 64 (one engine a box: `serve --engines 1`), 4,096-token context, 32-token pages, 1,024-token prefill chunks, bf16 KV, without the released activation roundings (`TRNRT_DSV41_QUANTIZE=0`, set by the build) | plain decode, buckets 1,2,4,8,16 | 16 (16) | 128 | 1 GiB | none |
 
