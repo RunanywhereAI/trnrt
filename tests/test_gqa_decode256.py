@@ -384,13 +384,15 @@ def test_nki_simulator_the_page_view_with_the_exit_is_wrong(monkeypatch):
 
 def test_the_exit_is_used_where_the_device_proved_it(monkeypatch):
     """attend passes early_exit 1 only at B <= EXIT_MAX_ROWS on rungs of at least EXIT_MIN_PRIOR tokens (the qwen38 build:
-    B 1 / 2 / 4 on the 512- and 1,024-page rungs), with the 64-token view; elsewhere 0 with the page view."""
-    seen = []
+    B 1 / 2 / 4 on the 512- and 1,024-page rungs), with the 64-token view; elsewhere 0 with the page view. max_context_len
+    is the longest row's context, clamped to the window: a padded row at or past the rung must not run the loop past it."""
+    seen, mcls = [], []
 
     class Kernel:
         def __getitem__(self, grid):
             def call(**kw):
                 seen.append((kw["B"], kw["s_prior"] // 256, kw["early_exit"], kw["block_len"], kw["table"].shape[1]))
+                mcls.append((kw["s_prior"], int(kw["mcl"][0])))
                 return torch.zeros(kw["B"], kw["H"], D, 1)
 
             return call
@@ -417,3 +419,11 @@ def test_the_exit_is_used_where_the_device_proved_it(monkeypatch):
     for B, P, ee, bl, w in seen:
         on = B <= 4 and P >= 512
         assert (ee, bl, w) == ((1, 64, 4 * P) if on else (0, 256, P)), (B, P)
+    assert all(m == 101 for _, m in mcls)
+    mcls.clear()
+    q = torch.zeros(2, 3, D)
+    pos = torch.tensor([100, 512 * 256 + 7])  # a padded row past the 512-page window
+    gd.attend(
+        q, q[:, 0], q[:, 0], torch.zeros(1024, 1, D), torch.zeros(1024, 1, D), torch.zeros(2, 512), pos, 256, D**-0.5
+    )
+    assert mcls == [(512 * 256, 512 * 256)]
