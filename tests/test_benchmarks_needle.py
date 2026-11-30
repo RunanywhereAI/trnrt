@@ -250,6 +250,9 @@ def test_the_parser_counts_a_code_only_under_its_own_vaults_name():
     # A code with digits added is a different code (a substring match passed all three with a 0 appended).
     assert not any(N.parse("Alder: 111111110\nBrindle: 922222222\nCormorant: 333333334", needles).values())
     assert N.parse("Alder: `11111111`.", needles)["Alder"]
+    # The code given for the vault is the first one after its name; a right one after a wrong one does not count.
+    assert not N.parse("Alder: 22222222 (not 11111111)", needles)["Alder"]
+    assert N.parse("**Alder** (vault 1): 11111111", needles)["Alder"]
 
 
 def test_with_the_counters_a_correct_model_passes_and_every_needle_crossed_a_restore():

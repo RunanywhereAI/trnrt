@@ -135,9 +135,9 @@ def question(needles) -> str:
 
 
 def parse(text: str, needles) -> dict[str, bool]:
-    """Vault name -> whether the code stated for THAT vault is right: the text from the name to the next vault name must
-    contain the code as a number of its own, so a code under another vault's name does not count, nor one with digits
-    added."""
+    """Vault name -> whether the code stated for THAT vault is right: the first 8-digit number between the name and the
+    next vault name must be the code, so a code under another vault's name does not count, nor one with digits added,
+    nor a right code mentioned after a wrong one ("Alder: 22222222 (not 11111111)")."""
     out = {}
     names = [n for _, n, _ in needles]
     for _, name, code in needles:
@@ -147,7 +147,9 @@ def parse(text: str, needles) -> dict[str, bool]:
             continue
         later = [text.find(o, i + len(name)) for o in names if o != name]
         j = min([x for x in later if x >= 0] or [len(text)])
-        out[name] = re.search(rf"(?<!\d){re.escape(code)}(?!\d)", text[i:j]) is not None  # not inside a longer number
+        # the code given for this vault: the first 8-digit number after its name (build makes every code 8 digits)
+        given = re.search(r"(?<!\d)\d{8}(?!\d)", text[i + len(name) : j])
+        out[name] = given is not None and given.group() == code
     return out
 
 

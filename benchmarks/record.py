@@ -44,7 +44,8 @@ def scrub(x, ips: bool = True):
     if isinstance(x, str):
         out, i = [], 0
         for m in _URL.finditer(x):
-            out += [_plain(x[i : m.start()], ips), f"{m.group(1)}<server>{m.group(2)}"]
+            rest = _IPV4.sub("<ip>", m.group(2)) if ips else m.group(2)  # an address in the path or query goes too
+            out += [_plain(x[i : m.start()], ips), f"{m.group(1)}<server>{rest}"]
             i = m.end()
         return "".join([*out, _plain(x[i:], ips)])
     return x

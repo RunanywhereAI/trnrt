@@ -767,6 +767,8 @@ def test_a_result_names_no_machine():
         }
     )
     assert s["url"] == "http://<server>/v1/chat/completions"
+    # an address in a URL's path or query is scrubbed too, not only its host
+    assert record.scrub("probed http://localhost/probe?target=127.0.0.1") == "probed http://<server>/probe?target=<ip>"
     assert s["log"] == "client on <ip> wrote <path>/profile_export.jsonl."
     assert s["tokenizer_id"] == "<path>/GLM-5.3-Flash"
     assert s["lnl"] == "2.11.0.1.0.1284+f49d8626" and s["neuronx_cc"] == "2.27.5334.0"  # versions keep their digits
