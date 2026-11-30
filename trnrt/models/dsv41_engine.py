@@ -646,6 +646,8 @@ def load(
                 put(blk, "engram.embed.weight", f"{pre}engram.embed.weight", rows.weight, f"{pre}engram.embed.weight")
                 put(blk, "engram.embed.scale", f"{pre}engram.embed.scale", rows.scale, f"{pre}engram.embed.scale")
             finish(blk, pre)
+            if blk.engram is not None:  # its key and value products' weights, transposed here once, not in every graph
+                blk.engram.pretranspose(dtype)
     want = {"embed", "norm", "lm_head"} | {
         f"layers.{i}.{n}" for i, b in enumerate(model.layers) for n, _ in b.named_parameters()
     }

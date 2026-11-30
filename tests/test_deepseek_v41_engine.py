@@ -159,6 +159,11 @@ def test_every_parameter_is_filled_from_the_files(tiny):
         for n, p in blk.named_parameters():
             if ".experts." in n:
                 continue
+            if n == "engram.wkv.weight":  # held as its key and value rows, transposed at load (Engram.pretranspose)
+                assert p.numel() == 0
+                got = torch.cat([blk.engram.wk_t, blk.engram.wv_t], 1).t()
+                assert torch.equal(got, state[f"layers.{i}.{n}"].to(got.dtype)), f"layers.{i}.{n}"
+                continue
             want = state[f"layers.{i}.{n}"]
             got = p.data if p.dtype == torch.uint8 else p.data.to(want.dtype)  # the Engram tables stay raw bytes
             assert torch.equal(got, want.view(torch.uint8) if p.dtype == torch.uint8 else want), f"layers.{i}.{n}"

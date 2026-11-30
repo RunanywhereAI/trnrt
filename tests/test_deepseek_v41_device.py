@@ -6,6 +6,7 @@ the CPU arithmetic are what that measurement assumed).
   where they see a key; at position 0 a padding row of a chunk past the window sees none.
 - Engram's n-gram ids are hashed on the host (the model's host_ids) and reach the graphs as ngram_ids; the engine steps
   the model without overlap, so every input token is on the host when its ids are hashed.
+- Engram's key and value are two products with weights transposed at load, never a split of one product.
 
 The checkpoint is tests/dsv41_engine_util.py's tiny released-format model with Engram (6 layers, window 16), in full
 precision (TRNRT_DSV41_QUANTIZE=0, the dsv41 build's).
@@ -153,3 +154,26 @@ def test_a_call_without_the_host_ids_is_refused(tiny):
     with pytest.raises(ValueError, match="need ngram_ids"):
         model.prep_prefill(torch.tensor([3, 4]), torch.tensor([0, 1]), torch.tensor([1]))
     assert not hasattr(model, "_engram_ids") and len(model.state_layers()) == 1  # no in-graph hash, no history row
+
+
+def test_engrams_key_and_value_are_two_products_of_weights_transposed_at_load(tiny):
+    """The loaded model's Engram gate, traced: two matmuls, no split of one product (which lowered to slices of the
+    flattened rows on a Neuron device, right only for row 0) and no transpose of a weight (wkv is held transposed, its own
+    weight emptied). The values are the one product's: the reference tests through the engine cover them."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from tests.test_deepseek_v41_engine import load
+
+    path, _, _ = tiny
+    model = load(path)
+    eng = next(b.engram for b in model.layers if b.engram is not None)
+    assert eng.wkv.weight.numel() == 0 and eng.wk_t.shape == (eng.width, eng.hc * eng.dim)
+    h, rows = torch.randn(2, 3, eng.hc, eng.dim), torch.randn(2, 3, eng.width)
+
+    def gate(h, r):  # a plain function: make_fx counts a bound method's self among the traced arguments
+        return eng.add_lookup(h, r)
+
+    g = make_fx(gate)(h, rows)
+    ops = [str(n.target) for n in g.graph.nodes if n.op == "call_function"]
+    assert not [o for o in ops if "split" in o or o.startswith(("aten.t.", "aten.transpose", "aten.permute"))], ops
+    assert sum(o.startswith(("aten.mm", "aten.matmul", "aten.bmm")) for o in ops) == 2, ops
