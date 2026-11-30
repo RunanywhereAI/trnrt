@@ -178,10 +178,16 @@ def kernel_takes(spec: LinearSpec, x: torch.Tensor) -> bool:
     return GDN_KERNEL and x.device.type != "cpu" and spec.head_k_dim == 128 and spec.head_v_dim == 128
 
 
+DECODE_KERNEL_MIN_ROWS = 2  # trn2, Qwen3.8-27B tp 8 decode captures [M]: at B 1 the kernel's GDN layer took 108.4 us
+#                             against the torch form's 93.2 (it splits rows over the two programs, so one row runs on one
+#                             program); at B 8, 152.0 against 182.9. B 1 keeps the torch form.
+
+
 def decode_kernel_takes(spec: LinearSpec, x: torch.Tensor, nk: int, nv: int) -> bool:
-    """Whether the decode form runs the NKI GDN decode kernel: the opt-in is set and kernels/gdn_decode.py takes the
-    shapes (x on a device, 128-dim heads, nv a multiple of nk and at most its MAX_H)."""
-    if not GDN_DECODE_KERNEL:
+    """Whether the decode form runs the NKI GDN decode kernel: the opt-in is set, the step has at least
+    DECODE_KERNEL_MIN_ROWS rows (x [B, hidden]), and kernels/gdn_decode.py takes the shapes (x on a device, 128-dim heads,
+    nv a multiple of nk and at most its MAX_H)."""
+    if not GDN_DECODE_KERNEL or x.shape[0] < DECODE_KERNEL_MIN_ROWS:
         return False
     from ..kernels import gdn_decode
 
