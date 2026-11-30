@@ -223,8 +223,9 @@ accepted forms the compiler rejects. So every new form gets a device run checked
 This repository's own check: the graphs this code builds, and their kernel binaries, are compared with a reference build
 measured on the device. They must match modulo names and `rev` values ([`tools/graph_equiv.py`](../tools/graph_equiv.py)).
 At release 0.1.0 they did against the build its published numbers were measured on: all 157 graphs of its default
-batch-12 configuration read EQUAL on all 32 ranks. In this release, `latency`, `balanced` and `throughput` read EQUAL
-against the builds we serve ([KNOWN_ISSUES.md](KNOWN_ISSUES.md#verification-status)).
+batch-12 configuration read EQUAL on all 32 ranks. On 0.2.0's code with the serve fixes, `balanced` and `throughput`
+read EQUAL against the builds behind 0.2.0's 16-32 user numbers, and `latency` against the latency build we serve
+([KNOWN_ISSUES.md](KNOWN_ISSUES.md#verification-status)).
 
 ## Prefill kernels
 

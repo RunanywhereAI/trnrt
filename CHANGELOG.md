@@ -15,8 +15,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
   point's build in the point's acceptance mode. The compile, serve and client scripts have a `--dry-run`.
 - The benchmark mode (`--spec-synth-al`) announces itself. `trnrt serve` and the engines warn in their output and logs,
   and `GET /health` carries a `benchmark_mode` block (the engine's from its start, a failed engine's 503 included; the
-  router's once its polls have seen an engine in the mode). Every response of the engine, and of the router once it has
-  seen the mode, carries the header `x-trnrt-synthetic-acceptance`. The accuracy tools read every engine's mode from
+  router's once its polls have seen an engine in the mode). Every response of the engine (a 500 from an unhandled
+  exception excepted), and of the router once it has seen the mode, carries the header `x-trnrt-synthetic-acceptance`. The accuracy tools read every engine's mode from
   `/v1/stats` and refuse a server with any engine in it.
 
 ### Changed

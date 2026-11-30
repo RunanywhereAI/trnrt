@@ -122,6 +122,7 @@ count and the commit. It is scrubbed of hosts, addresses and paths:
 
 ```bash
 IMAGE=trnrt benchmarks/versions.sh > versions.json                       # on the serving host
+mkdir -p results
 python3 -I benchmarks/record.py --point agentx-c16 --score runs/agentx-c16/score.json --versions versions.json \
   --client-cpus 48 --out results/agentx-c16.json
 ```
