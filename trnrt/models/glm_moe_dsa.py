@@ -290,6 +290,15 @@ class GlmMoeDsaForCausalLM(plain.PlainDecoder):
     def build_layer(self, i: int) -> nn.Module:
         return GlmLayer(self.cfg, i, self.dtype, self.tp_size, self.keep_fp8)
 
+    # Every graph at -O1, in place of the platform's -O2 (engine/model_runner.py cc_opts). On trn2 (neuronx-cc 2.27) at -O2
+    # a 1,024-row prefill piece with the expert-parallel MoE kernel failed to compile (NCC_IGCA103), decode pieces of two
+    # or more rows hit NCC_ILSR902, and a 4,096-row prefill shape took about 2 hours against 15 minutes at -O1. The
+    # device checks of this build (the 4-layer comparison with the CPU and the whole-model run) were compiled at -O1.
+    CC_REPLACE_OPT = True
+
+    def extra_compiler_args(self, kind: str, rows: int) -> tuple[str, ...]:
+        return ("-O1",)
+
     def bind_scratch(self, max_rows: int, max_keys: int | None) -> None:
         """IndexShare's selection scratch [max_rows, index_topk] int32, shared by the layers that write or read it."""
         users = [layer for layer in self.layers if layer.publish or layer.shared]
