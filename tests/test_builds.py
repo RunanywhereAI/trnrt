@@ -118,7 +118,7 @@ EXPECTED = {
         "max_running": 8,
         "decode_batch_buckets": (1, 2, 4, 8),
         "page_buckets": (128, 512, 1024),
-        "kv_cache_gb": 8.0,
+        "kv_cache_gb": 10.0,
         "state_checkpoints": 16,
         "state_seats": 8,
         "state_spec_seats": None,

@@ -155,7 +155,7 @@ PRESETS["qwen38"] = {
     "max_model_len": 262_144,
     "page_size": 256,
     "kv_cache_dtype": "auto",
-    "kv_cache_gb": 8.0,
+    "kv_cache_gb": 10.0,
     "max_num_seqs": 16,
     "max_running": 8,
     "decode_buckets": (1, 2, 4, 8),
@@ -429,6 +429,19 @@ def build_fields(build: str, device: str = "neuron") -> dict:
 # that folds shell.REV folds it at import. Every build runs with it.
 PRESET_ENV: dict[str, dict[str, str]] = {name: {"TRNRT_DMA_HW": "1"} for name in PRESETS}
 PRESET_ENV["glm53"]["TRNRT_GLM_MOE_EP"] = "1"  # its experts expert-parallel (models/glm_moe_dsa.py MOE_EP)
+# The family builds' vocabulary head emits fp32 logits from the matmul's fp32 accumulator (kernels/head_fp32.py) and samples
+# on each rank's vocabulary shard (PlainDecoder._sample_vp). The bf16 head rounded near-tied logits into exact ties: on
+# trn2, Qwen3.8-27B's greedy agreement with an fp32 reference over 512 tokens (64 layers, 8 in flight) was 0.926 with the
+# bf16 head, every divergence an exact device tie, and 0.998 with the fp32 head; the vocabulary-parallel sampler gave the
+# same tokens and states bit for bit and removes the full-vocabulary gather.
+for _b in ("qwen38", "glm53"):
+    PRESET_ENV[_b].update({"TRNRT_FP32_HEAD": "1", "TRNRT_VP_SAMPLER": "1"})
+# Qwen3.8-27B's device kernels (models/gdn.py, models/gqa.py): the Gated DeltaNet decode step from two rows, and the
+# head_dim-256 attention for prefill and decode. On trn2 they halved the 8-row decode step (52.95 -> 25.45 ms, 64 layers,
+# a 4,096-token rung) and passed the same accuracy check as the torch forms.
+PRESET_ENV["qwen38"].update(
+    {"TRNRT_QWEN_GDN_DECODE_KERNEL": "1", "TRNRT_QWEN_ATTN256_PREFILL": "1", "TRNRT_QWEN_ATTN256_DECODE": "1"}
+)
 # DeepSeek-V4.1-Flash without the released activation roundings (models/dsv41_engine.py, read when each rank builds the
 # model). They have never run on a device: they put copysign and float8_e4m3fn casts at e4m3fn's 448 into the graphs
 # (trn2's e4m3 tops out at 240), and at tp 64 the model refuses them outright, since its expert slices are not whole
