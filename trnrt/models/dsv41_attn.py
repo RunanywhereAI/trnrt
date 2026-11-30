@@ -32,6 +32,7 @@ import torch
 import torch.nn.functional as F
 
 from . import dsv41_quant as Q
+from . import dsv41_select
 from .deepseek_v41 import topk_floor
 
 # ------------------------------------------------------------------------------- helpers
@@ -101,6 +102,20 @@ def rope_tail(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rd: int, in
 def topk_indices(x: torch.Tensor, k: int) -> torch.Tensor:
     """Indices of the `k` largest values along the last dim, by the function form of torch.topk."""
     return torch.topk(x, k, dim=-1).indices
+
+
+def select_form() -> str:
+    """How the indexer picks its `index_topk` entries above the dense regime, from TRNRT_DSV41_SELECT (read when a graph
+    is traced): "bisect" (the default) is dsv41_select.select_short_rows, the sort-free form that ran right on trn2;
+    "topk" is `safe_topk` and a scatter into the mask, which on trn2 at -O2 gave garbage (dsv41_select's docstring) and
+    has not run at -O1. Both pick the same set unless the keep-th largest score is tied: the bisection then takes the
+    lowest indices, the top-k any of them."""
+    import os
+
+    form = os.environ.get("TRNRT_DSV41_SELECT", "bisect").strip().lower()
+    if form not in ("bisect", "topk"):
+        raise ValueError(f"TRNRT_DSV41_SELECT={form!r}: bisect or topk")
+    return form
 
 
 def safe_topk(scores: torch.Tensor, k: int) -> torch.Tensor:
@@ -483,6 +498,8 @@ def indexer(
         # is valid iff it is reachable, the reference's rule (`idxs < compress_lens`), which keeps a reachable pick even
         # when the candidate mask scored it -inf.
         return reach
+    if select_form() == "bisect":
+        return dsv41_select.select_short_rows(score, reach, lens, p.index_topk)
     idx = safe_topk(score, p.index_topk)
     # invalid picks go to a spill column instead of being scattered as False: a row may name an entry twice only when
     # -inf-tied, and writing False in place could clear a True that a valid pick of the same entry had just set
