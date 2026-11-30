@@ -1,6 +1,7 @@
 # Benchmarks
 
-The recipes behind every trn2 number we publish for GLM-5.3-Flash: what was served, how the load was generated, and how a
+The recipes behind the trn2 numbers in the comparison of GLM-5.3-Flash with H100 and H200 (AgentX and 8K/1K, 25 Nov
+2026; the older two-engine tables in docs/RESULTS.md used release 0.1.0's presets): what was served, how the load was generated, and how a
 run is scored and checked for accuracy. One row of [points.csv](points.csv) is one measurement; its `published` column
 dates the run behind the point's published number, and is empty for the AgentX points at 2, 6, 7 and 12 users, which
 this repository has not measured. Each point is served by a build from [builds.csv](builds.csv), and each build's engine

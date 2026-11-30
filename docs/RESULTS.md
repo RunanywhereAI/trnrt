@@ -7,8 +7,9 @@ earlier build of TrnRT, at release 0.1.0's batch presets, which this release's b
 for all 157 graphs that build compiles in its default batch-12 configuration. Its positive control (one constant changed
 in one prefill kernel) read DIFFER on exactly the graphs that kernel builds. On the device, this repository's outputs were
 byte-identical to that build's on 384 of 384 requests, and the README's two-engine serve passed end to end. The
-[comparison with H100 and H200](#against-h100-and-h200-inferencex-agentx-and-8k1k) is a run of this release; its checks
-are in [KNOWN_ISSUES.md](KNOWN_ISSUES.md#verification-status).
+[comparison with H100 and H200](#against-h100-and-h200-inferencex-agentx-and-8k1k) is a run of this repository's code
+on 25 Nov 2026 (0.2.0 with the serve fixes, before 0.3.0's model families); its checks are in
+[KNOWN_ISSUES.md](KNOWN_ISSUES.md#verification-status).
 
 ## Serving layout
 
@@ -234,7 +235,8 @@ Each row names the build that measured it ([builds](../benchmarks/README.md#buil
   trn2 user is slower: P90 interactivity is 10.7-66.3 tok/s per user on trn2 against 50.1-272 on H200, and where the two
   ranges overlap (50-66 tok/s), H200 delivers more tokens per $.
 - **8K/1K, MTP off on every system:** trn2 delivers 0.89-1.00× H200's tokens per $ at 1-8 users, 0.82× at 16, 0.64× at
-  32 and 0.52× at 64. This recipe has no prefix reuse.
+  32 and 0.52× at 64. This recipe's prompts share no prefix; its client's warmup sends the first timed prompt, so one
+  timed request per run can find it cached.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/results-agentx-users-dark.png">

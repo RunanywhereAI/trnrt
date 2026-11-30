@@ -724,7 +724,7 @@ FAKE_DOCKER = """#!/usr/bin/env bash
 # docker's stand-in: `image inspect` prints an id or a revision; `run ... python3 -` runs stdin with the local Python,
 # where dpkg-query is FAKE_DPKG
 case "$1 $2" in
-  "image inspect") case "$*" in *revision*) echo 704e7b6b;; *) echo sha256:abc;; esac ;;
+  "image inspect") case "$*" in *revision*) echo a1b2c3d4;; *) echo sha256:abc;; esac ;;
   "run --rm") exec python3 - ;;
   *) exit 9 ;;
 esac
@@ -778,10 +778,10 @@ def test_a_result_names_no_machine():
 
 
 def test_a_result_keeps_the_neuron_runtime_versions(tmp_path):
-    # versions.sh's real output on 25 Nov: the runtime's four-part versions read as IPv4 addresses, and an earlier
-    # scrub replaced every one of them with <ip>
+    # versions.sh's output with the package versions of 25 Nov (the image id and revision are made up): the runtime's
+    # four-part versions read as IPv4 addresses, and an earlier scrub replaced every one of them with <ip>
     versions = {
-        "image": {"id": "sha256:c32de67d", "trnrt_revision": "704e7b6b"},
+        "image": {"id": "sha256:0f1e2d3c", "trnrt_revision": "a1b2c3d4"},
         "image_contents": {
             "deb": {"aws-neuronx-runtime-lib": "2.34.10.0-ac18d186d", "aws-neuronx-tools": "2.32.28.0-526c2b7f6"}
         },
@@ -796,13 +796,13 @@ def test_a_result_keeps_the_neuron_runtime_versions(tmp_path):
     r = json.loads(out.read_text())
     assert r["versions"] == versions
     assert r["note"] == "client at <ip>"  # everywhere else an address is still scrubbed
-    assert r["commit"] == "704e7b6b"  # the served image's revision, not this checkout's HEAD
+    assert r["commit"] == "a1b2c3d4"  # the served image's revision, not this checkout's HEAD
 
 
 def test_a_result_cites_the_served_commit_and_refuses_one_it_cannot_tell(monkeypatch):
-    served = {"image": {"trnrt_revision": "704e7b6b4f0db1be"}}
-    assert record.commit_of(None, served) == "704e7b6b4f0db1be"
-    assert record.commit_of("704e7b6b", served) == "704e7b6b4f0db1be"  # a prefix of it agrees
+    served = {"image": {"trnrt_revision": "a1b2c3d4e5f60718"}}
+    assert record.commit_of(None, served) == "a1b2c3d4e5f60718"
+    assert record.commit_of("a1b2c3d4", served) == "a1b2c3d4e5f60718"  # a prefix of it agrees
     with pytest.raises(SystemExit, match="contradicts"):
         record.commit_of("abc", served)
     assert record.commit_of("abc", None) == "abc"
