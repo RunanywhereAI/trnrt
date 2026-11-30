@@ -1279,7 +1279,10 @@ def _search_cost(pattern: str) -> tuple[str | None, int]:
             elif op is c.AT:
                 live = walked(live, 1)
             elif op is c.SUBPATTERN:
-                live = scan(av[3], live)
+                # A capturing group's two marks are steps too, run again at every character a live repeat gives back:
+                # \w+ then 64 empty groups then @ took 51 times as long as \w+@ over 2048 characters
+                mark = 1 if av[0] is not None else 0
+                live = walked(scan(av[3], walked(live, mark)), mark)
             elif op in (c.ASSERT, c.ASSERT_NOT):
                 if not one_way(av[1]):
                     raise _Backtracking(
@@ -1310,6 +1313,9 @@ def _search_cost(pattern: str) -> tuple[str | None, int]:
                     out += scan(alt, list(live))
                 live = walked(merged(out), len(av[1]) - 1)
             elif op is c.GROUPREF_EXISTS:
+                # The test of the group is a step, run again at every character a live repeat gives back, whichever
+                # branch follows: () then \w+ then 100 of (?(1)|) then @ took 49 times as long as \w+@
+                live = walked(live, 1)
                 out = scan(av[1], list(live))
                 # With no "no" branch, an unset group matches the empty text, so the repeats before it stay live:
                 # (x)?a*(?(1)b)a*c is a*a*c when group 1 is unset
