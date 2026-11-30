@@ -5,6 +5,26 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ## [Unreleased]
 
+### Added
+
+- The `dsv41` build (`--preset dsv41`): DeepSeek-V4.1-Flash on one tp-64 engine a box, 4,096 tokens of context in
+  32-token pages, 1,024-token prefill chunks, bf16 KV, without the released activation roundings
+  (`TRNRT_DSV41_QUANTIZE=0`, set by the build).
+- A model may add neuronx-cc arguments per graph, by graph kind and rows (`extra_compiler_args(kind, rows)`, appended
+  after the platform's and the model type's). None by default, so no existing compile key moves.
+- A model may have the host compute per-token ids for every call (`host_ids`), passed as the graphs' `ngram_ids`; the
+  engine steps such a model without overlap.
+
+### Changed
+
+- DeepSeek-V4.1-Flash takes the forms its device bring-up needs ([docs/MODELS.md](docs/MODELS.md)): prefill padding rows
+  at the chunk's first position, Engram ids hashed on the host and its key and value as two products, the indexer's
+  selection by bisection with short rows taking their reachable entries, `-O1` on every graph and a 30M instruction
+  limit on prefill graphs, a one-hot vocabulary head, the mHC sums one stream at a time above 512 rows, and one plain
+  `index_copy_` per tensor for the deferred cache writes. Its graphs and compile keys change. GLM-5.3-Flash's,
+  Qwen3.8-27B's and GLM-5.3's graphs and host inputs are meant to stay as they were; the `tools/graph_equiv.py` check
+  is owed.
+
 ## [0.3.0] - 2026-11-30
 
 Three experimental model families next to GLM-5.3-Flash (Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash), the recipe
