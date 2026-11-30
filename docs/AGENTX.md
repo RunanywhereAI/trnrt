@@ -92,8 +92,9 @@ The mode adds one input to one small graph (the draw's flags), so it needs its o
 A server in the mode says so wherever a client or an operator looks:
 - a warning from `trnrt serve` before the engines start and again when the router serves, and one in each engine's log;
 - a `benchmark_mode` block in `GET /health`, on the engine at once and on the router from its first poll of the engines;
-- the header `x-trnrt-synthetic-acceptance: <length>` on every response of the engine, and on every response of the
-  router from its first poll of the engines;
+- the header `x-trnrt-synthetic-acceptance: <length>` on every response the engine's app returns (a 500 from an
+  unhandled exception comes from the server beneath it, without the header), and on every response of the router from
+  its first poll of the engines;
 - `gauges.spec.synth_al` in each engine's `GET /v1/stats` from its start, and so in the router's, which asks every
   engine at the moment of the request.
 

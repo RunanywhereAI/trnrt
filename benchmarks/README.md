@@ -127,5 +127,5 @@ python3 -I benchmarks/record.py --point agentx-c16 --score runs/agentx-c16/score
 ```
 
 The scorers print one JSON object per run, with tokens per dollar at SemiAnalysis's trn2 rate ($0.58 per chip-hour) and at
-AWS's EC2 Capacity Block list price for trn2.48xlarge ($35.76 an hour, $2.235 per chip-hour). `--price NAME=USD` adds
-another.
+AWS's EC2 Capacity Block list price for trn2.48xlarge ($35.76 an hour, $2.235 per chip-hour). `--price NAME=USD`
+(repeatable) replaces those two with the prices given.
