@@ -190,6 +190,12 @@ PRESETS["glm53"] = {
     "decode_buckets": (1, 2, 4, 8, 16),
     "page_buckets": (16,),
     "prefill_page_buckets": (16,),
+    # Prefill chunks of at most 1,024 rows: a 4,096-row chunk's layer runs hold the indexer's per-head scores ([4,096,
+    # 32, 4,096] fp32, 2 GiB) and needed 4.5 GB of scratchpad each (neuronx-cc 2.27), and with them the engine's graphs
+    # did not fit a NeuronCore's HBM (Allocation Failure at load, 22.8 GiB a logical core). Longer chunks return once
+    # the indexer scores and selects in one kernel, with no such transient.
+    "max_prefill_tokens": 1024,
+    "prefill_buckets": (512, 1024),
     "state_checkpoints": 0,
     "state_seats": 16,
     "host_cache_gb": 0.0,

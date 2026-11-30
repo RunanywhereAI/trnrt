@@ -136,6 +136,8 @@ EXPECTED = {
         **COMMON,
         "tp": 64,
         "max_model_len": 4096,
+        "max_prefill_tokens": 1024,
+        "prefill_token_buckets": (512, 1024),
         "prefill_page_buckets": (16,),
         "max_num_seqs": 16,
         "max_running": 16,
@@ -559,3 +561,5 @@ def test_every_glm53_graph_shape_has_a_device_selection():
     ]
     # the limit bites: the build's earlier 131,072-token page bucket would not have been held at 16 decode rows
     assert not dsa_topk.supported(16, 512 * ps)
+    # and its prefill chunks stay at most 1,024 rows: a 4,096-row chunk's per-head index scores alone are 2 GiB
+    assert max(ecfg.resolved_prefill_token_buckets()) <= 1024
