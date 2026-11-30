@@ -19,15 +19,34 @@ projection's result is a partial sum for the caller to all-reduce.
 The batch forms, told apart by the block table: decode table [B, P], bias [B, 1, 1, L], x [B, H] (B sequences, one
 token each); chunk table [P], bias [1, 1, C, L], x [C, H] (one sequence). bias is 0 for visible keys and -1e30 for
 masked ones.
+
+Head-dim-256 prefill kernel route (opt-in, not yet run on a device): with TRNRT_QWEN_ATTN256=1 in the environment when this
+module is first imported, the chunk form of a layer the kernel takes (prefill256_takes: on a device, head_dim 256, one KV
+head a rank, a bf16 cache) runs its attention as kernels/gqa_prefill256.py, which masks by position and reads the cache
+segment by segment: no bias (models/qwen3_5.py then hands the layers a placeholder for it) and no gather of the rung.
 """
 
 from __future__ import annotations
+
+import os
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from .config import AttnSpec
+
+ATTN256 = os.environ.get("TRNRT_QWEN_ATTN256") == "1"  # read once: the opt-in NKI route of the head_dim-256 attention
+
+
+def prefill256_takes(model, layer, device: torch.device, C: int) -> bool:
+    """Whether a chunk of C rows of this attention layer runs kernels/gqa_prefill256.py: the opt-in is set, the cache
+    is bf16 (no fp8 scales: model.fp8_max None) and the kernel takes the shapes."""
+    if not ATTN256 or getattr(model, "fp8_max", None) is not None:
+        return False
+    from ..kernels import gqa_prefill256
+
+    return gqa_prefill256.takes(device, layer.spec.head_dim, layer.nkv, model.page_size, C)
 
 
 def kv_heads_per_rank(num_kv_heads: int, tp: int) -> int:
@@ -128,10 +147,16 @@ def attend(model, layer, x: torch.Tensor, positions: torch.Tensor, slot_mapping:
     q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
     model._store(layer.k_cache, slot_mapping, k)
     model._store(layer.v_cache, slot_mapping, v)
-    kc = model._load(layer.k_cache, table)  # [(B,) L, nkv, hd]
-    vc = model._load(layer.v_cache, table)
     G = nh // nkv
     scale = sp.scale if sp.scale is not None else hd**-0.5
+    if table.dim() == 1 and prefill256_takes(model, layer, x.device, T):  # the chunk through the kernel: q unscaled
+        from ..kernels import gqa_prefill256
+
+        o = gqa_prefill256.attend(q, layer.k_cache, layer.v_cache, table, positions[:1], model.page_size, scale)
+        o = o.reshape(T, nh * hd) * torch.sigmoid(gate)
+        return F.linear(o, layer.o)
+    kc = model._load(layer.k_cache, table)  # [(B,) L, nkv, hd]
+    vc = model._load(layer.v_cache, table)
     if table.dim() == 1:  # chunk: one sequence, C query rows
         s = torch.einsum("chgd,lhd->hgcl", q.view(T, nkv, G, hd), kc).float() * scale + bias
         o = torch.einsum("hgcl,lhd->chgd", torch.softmax(s, dim=-1).to(x.dtype), vc)

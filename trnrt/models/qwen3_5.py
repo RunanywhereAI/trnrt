@@ -168,6 +168,16 @@ class Qwen35ForCausalLM(PlainDecoder):
     def _norm(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         return gqa.zero_centred_norm(x, w, self.cfg.rms_norm_eps)
 
+    def _attn_inputs(self, vis_full, block_table, shape):
+        """A prefill chunk whose attention layers take the head_dim-256 kernel (gqa.prefill256_takes) reads no bias, so
+        a [1, 1, 1, 1] placeholder replaces the fp32 [C, L] one: 4 GiB a rank at C 4096 over a 262,144-token context,
+        which a trn2 core at tp 8 could not allocate (18 Oct)."""
+        if block_table.dim() == 1:
+            layer = next((l for l in self.layers if isinstance(l.spec, AttnSpec)), None)
+            if layer is not None and gqa.prefill256_takes(self, layer, block_table.device, shape[-1]):
+                return {None: (torch.zeros((1, 1, 1, 1), device=block_table.device), block_table)}
+        return super()._attn_inputs(vis_full, block_table, shape)
+
     def mixer(self, layer, x, positions, slot_mapping, table, bias, state_slot):
         if isinstance(layer.spec, LinearSpec):
             out = gdn.mix(self, layer, x, positions, slot_mapping, state_slot, chunk=table.dim() == 1)
