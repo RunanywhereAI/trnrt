@@ -67,9 +67,13 @@ def plain_rev() -> int:
 
 
 def test_every_build_needs_the_hardware_dge_knob():
-    assert BUILDS == ["balanced", "latency", "qwen38", "throughput"]
+    assert BUILDS == ["balanced", "glm53", "latency", "qwen38", "throughput"]
     assert set(cli.PRESET_ENV) == set(BUILDS)
-    assert all(cli.PRESET_ENV[p] == {"TRNRT_DMA_HW": "1"} for p in BUILDS)
+    assert all(cli.PRESET_ENV[p]["TRNRT_DMA_HW"] == "1" for p in BUILDS)
+    # GLM-5.3's experts expert-parallel, a model-import switch (models/glm_moe_dsa.py MOE_EP); no other build has one
+    assert {
+        p: set(cli.PRESET_ENV[p]) - {"TRNRT_DMA_HW"} for p in BUILDS if set(cli.PRESET_ENV[p]) != {"TRNRT_DMA_HW"}
+    } == {"glm53": {"TRNRT_GLM_MOE_EP"}}
 
 
 @pytest.mark.parametrize(

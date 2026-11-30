@@ -169,6 +169,32 @@ PRESETS["qwen38"] = {
     "host_cache_save_once": False,
     "pool_ascending": False,
 }
+# glm53: GLM-5.3 (models/glm_moe_dsa.py). ~745 GB of FP8 weights fit only one engine of the whole box: tp 64, ~12.7 GiB a
+# rank of weights (16 GiB without the vocab-parallel head), leaving ~5-8 GiB for the KV cache and the runtime. Its
+# experts run expert-parallel, 4 whole FP8 experts a rank through kernels/moe_ep.py (PRESET_ENV TRNRT_GLM_MOE_EP): the
+# torch expert path is a host loop that cannot be traced. Its KV cache is FP8, one 576-wide latent row a token
+# replicated on every rank (46.5 KiB a token with the indexer keys), so a rank holds ~65K tokens per GiB; it has no
+# recurrent state, so no state checkpoints and no host tier. Decode buckets 1-16.
+PRESETS["glm53"] = {
+    **_NO_SPEC,
+    "tp": 64,
+    "max_model_len": 131_072,
+    "page_size": 256,
+    "kv_cache_dtype": "fp8",
+    "kv_cache_gb": 3.0,
+    "max_num_seqs": 16,
+    "max_running": 16,
+    "decode_buckets": (1, 2, 4, 8, 16),
+    "page_buckets": (64, 256, 512),
+    "prefill_page_buckets": (64, 512),
+    "state_checkpoints": 0,
+    "state_seats": 16,
+    "host_cache_gb": 0.0,
+    "host_cache_ckpt_frac": 0.5,
+    "host_cache_batch": False,
+    "host_cache_save_once": False,
+    "pool_ascending": False,
+}
 # The build with no --preset (and no --users): every argument default below is its value.
 DEFAULT_PRESET = "balanced"
 # auto: the build for the expected users per engine (--users N), by band: (build, fewest users, most users or None).
@@ -257,13 +283,28 @@ BUILD_FIELDS: dict[str, dict] = {
         "dsa_row_classes_cw": False,
         "dsa_rowsplit_layout": "",
     },
+    "glm53": {
+        "kda_shell": False,
+        "mhc_seam": False,
+        "shell_mix_row_split": False,
+        "state_ckpt_mid_export": False,
+        "dsa_topk_rowsplit_big": False,
+        "dsa_cp_fail_trip": False,
+        "dsa_cp_fail_attn_trip": False,
+        "dsa_slots_pipe_rows": 0,
+        "sp_gather_direct": False,
+        "dsa_drop_unread_o_dec": False,
+        "dsa_row_classes": "",
+        "dsa_row_classes_cw": False,
+        "dsa_rowsplit_layout": "",
+    },
 }
 
 
 # The builds of the other model families (models/families.py, by module): a family's model runs only its own build on a
 # NeuronCore, since latency, balanced and throughput carry GLM-5.3-Flash's device kernel routes (BUILD_FIELDS) and the
 # latency build its MTP head. A family with no entry has no device build yet.
-FAMILY_BUILDS: dict[str, tuple[str, ...]] = {"qwen3_5": ("qwen38",)}
+FAMILY_BUILDS: dict[str, tuple[str, ...]] = {"qwen3_5": ("qwen38",), "glm_moe_dsa": ("glm53",)}
 # GLM-5.3-Flash's architecture names, as models/glm5_next.py ARCHITECTURES (tests/test_builds.py pins them equal). Kept as
 # strings here so that checking a GLM-5.3-Flash checkpoint imports no model module before the engine does.
 FLASH_ARCHITECTURES = ("Glm5NextForConditionalGeneration",)
@@ -330,6 +371,7 @@ def build_fields(build: str, device: str = "neuron") -> dict:
 # configuration like the decode routes: dsa_shell and mhc_pre_split bind dma_static by name at import, and every kernel
 # that folds shell.REV folds it at import. Every build runs with it.
 PRESET_ENV: dict[str, dict[str, str]] = {name: {"TRNRT_DMA_HW": "1"} for name in PRESETS}
+PRESET_ENV["glm53"]["TRNRT_GLM_MOE_EP"] = "1"  # its experts expert-parallel (models/glm_moe_dsa.py MOE_EP)
 _warned: set[str] = set()
 
 

@@ -131,10 +131,33 @@ EXPECTED = {
         "host_cache_save_once": False,
         "pool_ascending": False,
     },
+    # GLM-5.3: one engine of the box at tp 64, FP8 KV, no recurrent state (no checkpoints, no host tier)
+    "glm53": {
+        **COMMON,
+        "tp": 64,
+        "max_model_len": 131_072,
+        "prefill_page_buckets": (64, 512),
+        "max_num_seqs": 16,
+        "max_running": 16,
+        "decode_batch_buckets": (1, 2, 4, 8, 16),
+        "page_buckets": (64, 256, 512),
+        "kv_cache_gb": 3.0,
+        "state_checkpoints": 0,
+        "state_seats": 16,
+        "state_spec_seats": None,
+        "spec_method": None,
+        "spec_max_batch": 0,
+        "plain_decode": True,
+        "host_cache_gb": 0.0,
+        "host_cache_ckpt_frac": 0.5,
+        "host_cache_batch": False,
+        "host_cache_save_once": False,
+        "pool_ascending": False,
+    },
 }
 # The recurrent-state pool's rows: the scratch row, the seats' rows (1 + spec_k for a seat that speculates), the
 # checkpoint rows and the zero row.
-STATE_ROWS = {"latency": 34, "balanced": 50, "throughput": 50, "qwen38": 26}
+STATE_ROWS = {"latency": 34, "balanced": 50, "throughput": 50, "qwen38": 26, "glm53": 18}
 
 
 @pytest.fixture(autouse=True)
@@ -151,7 +174,7 @@ def _diff(a: EngineConfig, b: EngineConfig) -> dict:
 
 
 def test_the_builds_are_glm_flashs_three_and_one_per_family():
-    assert sorted(cli.PRESETS) == ["balanced", "latency", "qwen38", "throughput"]
+    assert sorted(cli.PRESETS) == ["balanced", "glm53", "latency", "qwen38", "throughput"]
     assert sorted(cli.BUILD_FIELDS) == sorted(cli.PRESETS)
     assert cli.DEFAULT_PRESET == "balanced"
 
@@ -195,6 +218,7 @@ def test_the_kda_routes_of_each_build():
         "balanced": False,
         "throughput": False,
         "qwen38": False,
+        "glm53": False,
     }
     for f in ("mhc_seam", "shell_mix_row_split", "state_ckpt_mid_export"):
         assert {n: cli.BUILD_FIELDS[n][f] for n in cli.PRESETS} == {
@@ -202,6 +226,7 @@ def test_the_kda_routes_of_each_build():
             "balanced": False,
             "throughput": True,
             "qwen38": False,
+            "glm53": False,
         }, f
 
 
@@ -227,6 +252,7 @@ def test_a_model_runs_only_its_own_builds_on_a_neuroncore(tmp_path):
         _ckpt(tmp_path, "Glm5NextForConditionalGeneration"),
     )
     glm53 = _ckpt(tmp_path, "GlmMoeDsaForCausalLM")
+    dsv41 = _ckpt(tmp_path, "DeepseekV41ForCausalLM")
     for build in ("balanced", "throughput", "latency"):
         with pytest.raises(SystemExit, match="--preset qwen38"):
             cli.engine_config(["--model", qwen, "--preset", build])
@@ -234,8 +260,11 @@ def test_a_model_runs_only_its_own_builds_on_a_neuroncore(tmp_path):
     assert cli.engine_config(["--model", qwen, "--preset", "qwen38"]).tp == 8
     with pytest.raises(SystemExit, match="qwen3_5 family's build"):
         cli.engine_config(["--model", flash, "--preset", "qwen38"])
-    with pytest.raises(SystemExit, match="no device build yet"):
+    with pytest.raises(SystemExit, match="--preset glm53"):
         cli.engine_config(["--model", glm53, "--preset", "balanced"])
+    assert cli.build_refusal(glm53, "glm53", "neuron") is None
+    with pytest.raises(SystemExit, match="no device build yet"):
+        cli.engine_config(["--model", dsv41, "--preset", "balanced"])
     assert cli.build_refusal(qwen, "balanced", "cpu") is None
     assert cli.build_refusal("zai-org/GLM-5.3-Flash", "qwen38", "neuron") is None  # a Hub id: checked by the engine
 
@@ -282,6 +311,7 @@ def test_the_decode_families_of_each_build():
         "balanced": ((8, 16, 24), (8, 16, 24)),
         "throughput": ((16, 24), (16, 24)),
         "qwen38": ((1, 2, 4, 8), (1, 2, 4, 8)),
+        "glm53": ((1, 2, 4, 8, 16), (1, 2, 4, 8, 16)),
     }
 
 
@@ -502,6 +532,7 @@ def test_the_docs_document_the_builds():
         "--preset balanced",
         "--preset throughput",
         "--preset qwen38",
+        "--preset glm53",
         "--preset auto",
         "--users",
         "--max-running",
