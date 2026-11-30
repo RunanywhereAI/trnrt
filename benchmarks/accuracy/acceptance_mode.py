@@ -73,6 +73,8 @@ def modes(body: object) -> list[float | None] | str:
         return m if isinstance(m, str) else [m]
     if "workers" in body:  # the router's /health
         return "a router's /health does not show each engine's mode; read its /v1/stats"
+    if "status" not in body:  # every engine /health has one; {"error": ...} is no answer, never real acceptance
+        return "the body is neither a /v1/stats nor an engine's /health answer"
     block = body.get("benchmark_mode")  # one engine's /health
     if block is None:
         return [None]

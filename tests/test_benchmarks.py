@@ -283,6 +283,8 @@ def test_the_acceptance_mode_check_reads_every_engine():
         {"status": "ok", "benchmark_mode": {"synthetic_acceptance_length": None}},
         {"status": "ok", "benchmark_mode": []},
         {"status": "ok", "workers": ["http://e0"], "benchmark_mode": {"synthetic_acceptance_length": [GOLDEN]}},
+        {"error": "stats unavailable"},  # no answer at all: read as an engine /health with no block, it passed as real
+        {},
     ],
 )
 def test_a_body_the_mode_cannot_be_read_from_is_refused_both_ways(body):
@@ -812,16 +814,24 @@ def test_a_result_cites_the_served_commit_and_refuses_one_it_cannot_tell(monkeyp
         record.commit_of(None, None)
 
 
+def test_a_score_is_recorded_only_under_the_point_it_ran():
+    """Both clients label their score with their point; a golden score filed under a real-acceptance point would be
+    recorded as build latency, synthetic_acceptance false."""
+    with pytest.raises(SystemExit, match="labelled 'fixed-golden-c1', not 'fixed-on-c1'"):
+        record.build_record("fixed-on-c1", {"label": "fixed-golden-c1"}, None, None, "abc", None)
+    assert record.build_record("fixed-on-c1", {"label": "fixed-on-c1"}, None, None, "abc", None)["build"] == "latency"
+
+
 def test_a_result_that_matches_a_private_pattern_is_refused(tmp_path, monkeypatch):
     pats = tmp_path / "p.json"
     pats.write_text(json.dumps({"patterns": [["a host", r"\bboxname\b", False, "host"]]}))
     score = tmp_path / "score.json"
-    score.write_text(json.dumps({"label": "ran on boxname", "requests_per_min": 1.0}))
+    score.write_text(json.dumps({"label": "agentx-c8", "requests_per_min": 1.0}))
     out = tmp_path / "result.json"
     monkeypatch.setenv("TRNRT_TRACE_PATTERNS", str(pats))
-    assert record.main(["--point", "agentx-c8", "--score", str(score), "--commit", "abc", "--out", str(out)]) == 2
+    argv = ["--point", "agentx-c8", "--score", str(score), "--commit", "abc", "--out", str(out)]
+    assert record.main([*argv, "--note", "ran on boxname"]) == 2
     assert not out.exists()
-    score.write_text(json.dumps({"label": "agentx-c8", "requests_per_min": 1.0}))
-    assert record.main(["--point", "agentx-c8", "--score", str(score), "--commit", "abc", "--out", str(out)]) == 0
+    assert record.main(argv) == 0
     r = json.loads(out.read_text())
     assert r["build"] == "latency-golden" and r["synthetic_acceptance"] is True and r["concurrency"] == 8

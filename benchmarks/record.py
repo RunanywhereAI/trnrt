@@ -104,6 +104,9 @@ def build_record(
     p = points().get(point)
     if p is None:
         raise SystemExit(f"no point {point!r}: `python3 -I benchmarks/points.py list`")
+    label = score.get("label")  # both clients label their score with the point they ran
+    if label is not None and label != point:
+        raise SystemExit(f"the score is labelled {label!r}, not {point!r}: record each score under the point it ran")
     rec = scrub(
         {
             "point": point,

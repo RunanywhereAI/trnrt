@@ -136,7 +136,8 @@ def question(needles) -> str:
 
 def parse(text: str, needles) -> dict[str, bool]:
     """Vault name -> whether the code stated for THAT vault is right: the text from the name to the next vault name must
-    contain the code, so a code under another vault's name does not count."""
+    contain the code as a number of its own, so a code under another vault's name does not count, nor one with digits
+    added."""
     out = {}
     names = [n for _, n, _ in needles]
     for _, name, code in needles:
@@ -146,7 +147,7 @@ def parse(text: str, needles) -> dict[str, bool]:
             continue
         later = [text.find(o, i + len(name)) for o in names if o != name]
         j = min([x for x in later if x >= 0] or [len(text)])
-        out[name] = code in text[i:j]
+        out[name] = re.search(rf"(?<!\d){re.escape(code)}(?!\d)", text[i:j]) is not None  # not inside a longer number
     return out
 
 
