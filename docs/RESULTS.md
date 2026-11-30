@@ -321,7 +321,8 @@ With trn2's real acceptance (the `latency` build; about 2.2 accepted tokens per 
   - `latency` (MTP, real acceptance): 97.50%;
   - `balanced`: 97.42%;
   - `throughput`: 97.57%;
-  - each passed the needle check.
+  - each passed the needle check, judged on its answers only: the server exports no host-tier counters, so a
+    restore from the host tier was not observed.
 
   `latency-golden` returns text that is not the model's (its drafts are not verified), so it has no accuracy score;
   `latency` is the same build with real acceptance.

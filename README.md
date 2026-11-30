@@ -86,8 +86,8 @@ trn2.48xlarge $2.235 per Trainium2 chip-hour ($35.76 per instance-hour), p5.48xl
 $6.866 per H200-hour. Every trn2 number is a run of this repository on 25 Nov 2026 with
 [benchmarks/](benchmarks/README.md) (the image from `docker/Dockerfile`, Neuron SDK 2.32, and a compile cache built from
 source). GSM8K is 97.4-97.6% on the builds served with real acceptance (strict exact match, 5-shot, all 1,319 problems),
-and each passed a needle test. GPU numbers are InferenceX's public runs; we report no accuracy score for them and did
-not check them. Every table, source run and the method:
+and each passed a needle test (on its answers; a host-tier restore is not observable on this server). GPU numbers are
+InferenceX's public runs; we report no accuracy score for them and did not check them. Every table, source run and the method:
 [docs/RESULTS.md](docs/RESULTS.md#against-h100-and-h200-inferencex-agentx-and-8k1k).</sub>
 
 ## Highlights
