@@ -793,12 +793,28 @@ class LLMEngine:
                 host_out = out.cpu()
             self.runner.launch_bound.done_through(out)  # this call and every launch before it are done
             tokens, lps, top_ids, top_lps = unpack(host_out, len(chunk))
+            if kind == "prefill" and host_out.shape[0] > 1:  # scored rows (prompt logprobs) follow the sampled one
+                self._prompt_logprobs(chunk[0], host_out[1:])
             for i, s in enumerate(chunk):
                 results[id(s)] = tokens[i]
                 n = s.req.params.logprobs
                 if s.sample and n is not None and s.req.status is Status.RUNNING:
                     s.req.logprobs.append((lps[i], top_ids[i][:n], top_lps[i][:n]))
         return [results[id(s)] for s in plan.seqs()]
+
+    @staticmethod
+    def _prompt_logprobs(s, rows) -> None:
+        """A scored prefill chunk's rows (ModelRunner.prefill with plp_targets): row i scores the token after position
+        s.start + i, kept for the positions the request still wants (Request.prompt_logprob_rows)."""
+        req = s.req
+        span = req.prompt_logprob_rows
+        if span is None:
+            return
+        ranks, lps, top_ids, top_lps = unpack(rows, s.num_tokens)
+        n = req.params.prompt_logprobs
+        for i, q in enumerate(range(s.start, s.end)):
+            if span[0] <= q < span[1]:
+                req.prompt_logprobs[q + 1] = (lps[i], int(ranks[i]), top_ids[i][:n], top_lps[i][:n])
 
     def _spec_after_prefill(self, s, hkey: str) -> None:
         """ModelRunner.spec_after_prefill, with the pages of a final chunk's later draft passes (k > 1: MTP KV up to
