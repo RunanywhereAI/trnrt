@@ -176,6 +176,13 @@ def test_fp8_block_scaled_checkpoint(ref_dir, tmp_path, block, tp, keep_fp8):
     assert (m0.w_gu.dtype == torch.float8_e4m3fn) == keep_fp8 and (m0.w_gu_scale is not None) == keep_fp8
     assert (models[0].layers[0].q_b.dtype == torch.float8_e4m3fn) == keep_fp8
     assert models[0].layers[0].idx_wproj.dtype == torch.float32  # weights_proj is never quantized
+    # the replicated projections are dequantized once at load whatever keep_fp8 says (mla_rope.init_layer: their
+    # in-graph dequant was most of a decode step's spills on trn2)
+    for name in ("w_a", "idx_wq_r", "idx_wq_n", "idx_wk"):
+        assert (
+            getattr(models[0].layers[0], name).dtype == torch.float32
+            and getattr(models[0].layers[0], name + "_scale") is None
+        ), name
     for r, m in enumerate(models):
         m._all_reduce = ranks.reducer(r)
     outs = ranks.run(lambda r: _run(models[r], ids))

@@ -101,7 +101,11 @@ def init_layer(layer, cfg, spec, i: int, nh: int, p, lin) -> None:
     dn, dr, dv, r, ql = m.qk_nope_head_dim, m.qk_rope_head_dim, m.v_head_dim, m.kv_lora_rank, m.q_lora_rank
     a = f"model.layers.{i}.self_attn."
     layer.nh, layer.nkv = nh, 1
-    lin("w_a", ql + r + dr, H, a + "q_a_proj")  # q_a_proj and kv_a_proj_with_mqa read the same input: one matmul
+    # The replicated projections (every rank holds them whole) are stored in the model dtype, dequantized once at load:
+    # dequantized in the graph at every call, w_a's FP8 block dequant was most of a decode step's spills on trn2 (7,468
+    # of 8,643 spill instructions; the bf16 copy took a batch-1 step from 158 to 90 ms on GLM-5.3 at tp 64). That costs
+    # 1.26 GiB a rank for w_a and ~0.19 GiB for the indexer's over FP8; the head-split weights stay FP8.
+    lin("w_a", ql + r + dr, H, a + "q_a_proj", dense=True)  # q_a_proj and kv_a_proj_with_mqa read the same input
     layer.q_a_norm = p(ql)
     lin("q_b", nh * (dn + dr), ql, a + "q_b_proj")
     layer.kv_a_norm = p(r)
@@ -112,9 +116,9 @@ def init_layer(layer, cfg, spec, i: int, nh: int, p, lin) -> None:
     if d is not None and d.full:
         # the indexer's query weight in two: every head's rope rows (in rope_order), then every head's other rows, so
         # the two query parts come from two matmuls and are never concatenated across the head axis (load_layer)
-        lin("idx_wq_r", d.n_heads * dr, ql, a + "indexer.wq_b")
-        lin("idx_wq_n", d.n_heads * (d.head_dim - dr), ql, a + "indexer.wq_b")
-        lin("idx_wk", d.head_dim, H, a + "indexer.wk")
+        lin("idx_wq_r", d.n_heads * dr, ql, a + "indexer.wq_b", dense=True)
+        lin("idx_wq_n", d.n_heads * (d.head_dim - dr), ql, a + "indexer.wq_b", dense=True)
+        lin("idx_wk", d.head_dim, H, a + "indexer.wk", dense=True)
         layer.idx_knorm_w, layer.idx_knorm_b = p(d.head_dim), p(d.head_dim)
         # weights_proj stays fp32 in transformers (GlmMoeDsaPreTrainedModel._keep_in_fp32_modules)
         layer.idx_wproj = p(d.n_heads, H, dtype=torch.float32)

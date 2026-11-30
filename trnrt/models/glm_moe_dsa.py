@@ -181,12 +181,13 @@ class GlmLayer(nn.Module):
         def p(*shape, dtype=dtype):
             return nn.Parameter(torch.empty(*shape, dtype=dtype), requires_grad=False)
 
-        def lin(name: str, n: int, k: int, module: str, experts: int | None = None):
+        def lin(name: str, n: int, k: int, module: str, experts: int | None = None, dense: bool = False):
             """A weight [(experts,) n, k]: FP8 with fp32 block scales [(experts,) n, ceil(k / bk)] when the model
-            keeps the checkpoint's FP8 and the module is quantized, else the model dtype."""
+            keeps the checkpoint's FP8 and the module is quantized, else the model dtype. dense: the model dtype
+            always, dequantized once at load (mla_rope.init_layer: the replicated latent and indexer projections)."""
             lead = () if experts is None else (experts,)
             bk = cfg.quant_expert_block if experts is not None else cfg.quant_block
-            if keep_fp8 and cfg.is_quantized(module, experts is not None):
+            if keep_fp8 and not dense and cfg.is_quantized(module, experts is not None):
                 setattr(self, name, nn.Parameter(torch.empty(*lead, n, k, dtype=FP8), requires_grad=False))
                 setattr(self, name + "_scale", p(*lead, n, -(-k // bk), dtype=torch.float32))
             else:
