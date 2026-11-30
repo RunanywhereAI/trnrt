@@ -22,11 +22,13 @@ Prompt-logprob scoring (PlainDecoder models; models/plp.py), for decode-vs-prefi
 prompt logprobs from the prompt's end, so every output position gets the prefill's teacher-forced logprob of REF's token
 there, its rank and the top 2 ("plp"; output_ids are the prefill's top-1, so --compare REF SCORED also works).
 --score-prompt 0,3 also scores those requests from prompt position 1 ("prompt_rows": logprob and rank of every prompt
-token). --compare-plp FREE SCORED: over every decoded position (output position >= 1; position 0 is the prefill's on both
-sides), d = |decode logprob - prefill teacher-forced logprob| of the decoded token, and the confident divergences (the
-prefill's top-1 is not the decoded token while both top-1 margins exceed 0.5 nat), pooled and per decode page rung of the
-position (--rungs pages of --page-size tokens); the last line is the statistic's verdict under the registered bars
-(pool mean <= 0.03, p99 <= 0.3, no confident divergence). --text-file: prompts from that file's text instead of LONG_TEXT.
+token). --compare-plp FREE SCORED: --compare's teacher-forced pool, split by the decode page rung of each position
+(--rungs pages of --page-size tokens): d = |FREE's logprob - SCORED's prefill logprob| of the decoded token at every
+output position where the prefill's top-1 is that token (a position where it is not is a divergence, kept out of the pool
+as --compare keeps it), p99 as --compare takes it; and the divergences where both top-1 margins (decode's, prefill's)
+exceed 0.5 nat. The last line is the verdict under the registered bars (pool mean <= 0.03, p99 <= 0.3, no such
+divergence); the pooled mean and p99 equal --compare FREE SCORED's. --text-file: prompts from that file's text
+instead of LONG_TEXT.
 
 TRNRT_DUMP_STATE=<dir> (report-only, a recurrent-state family): when a request finishes, every rank saves that request's
 state-pool row (each layer's conv window and recurrent state, StatePool.pools) to <dir>/req<i>.rank<r>.pt, and
@@ -417,47 +419,52 @@ def compare_plp(free_path: str, scored_path: str, page: int = 256, rungs: tuple 
     if len(free) != len(scored):
         print(f"{len(free)} vs {len(scored)} requests: the runs do not pair")
         return 2
-    by: dict = {}  # rung -> [d values, confident divergences]
+    by: dict = {}  # rung -> [pooled d values, divergences, confident divergences]
     for k, (a, b) in enumerate(zip(free, scored, strict=True)):
         if a["prompt_len"] != b["prompt_len"] or "plp" not in b or len(b["plp"]) != len(a["output_ids"]):
             print(f"request {k}: prompt {a['prompt_len']} vs {b['prompt_len']}, or not scored on this output")
             return 2
-        for i in range(1, len(a["output_ids"])):
+        for i in range(len(a["output_ids"])):  # every output position is teacher-forced on FREE's tokens
             tok, (lp, _, lps) = a["output_ids"][i], a["logprobs"][i]
             slp, _, sids, slps = b["plp"][i]
             pages = -(-(a["prompt_len"] + i + 1) // page)
             rung = next((g for g in rungs if pages <= g), f">{rungs[-1]}")
-            e = by.setdefault(rung, [[], []])
-            e[0].append(abs(lp - slp))
-            if sids[0] != tok and lps[0] - lps[1] > 0.5 and slps[0] - slps[1] > 0.5:
-                e[1].append((k, i, tok, sids[0], round(lps[0] - lps[1], 3), round(slps[0] - slps[1], 3)))
+            e = by.setdefault(rung, [[], [], []])
+            if sids[0] == tok:  # --compare's pool: positions where the prefill's top-1 is the decoded token
+                e[0].append(abs(slp - lp))
+                continue
+            e[1].append((k, i))
+            if lps[0] - lps[1] > 0.5 and slps[0] - slps[1] > 0.5:
+                e[2].append((k, i, tok, sids[0], round(lps[0] - lps[1], 3), round(slps[0] - slps[1], 3)))
 
-    def stats(d):
+    def stats(d):  # mean, p99 as --compare takes it, max
         v = sorted(d)
-        return sum(v) / len(v), v[min(len(v) - 1, int(0.99 * len(v)))], v[-1]
+        return sum(v) / len(v), v[int(0.99 * (len(v) - 1))], v[-1]
 
-    pool, conf = [], []
+    pool, conf, ndiv = [], [], 0
     for rung in sorted(by, key=str):
-        d, c = by[rung]
+        d, dv, c = by[rung]
         pool += d
         conf += c
-        mean, p99, mx = stats(d)
+        ndiv += len(dv)
+        mean, p99, mx = stats(d) if d else (float("nan"),) * 3
         print(
-            f"rung {rung} pages: {len(d)} positions, mean {mean:.4f}, p99 {p99:.4f}, max {mx:.4f}, confident "
-            f"divergences {len(c)}"
+            f"rung {rung} pages: {len(d)} positions, mean {mean:.4f}, p99 {p99:.4f}, max {mx:.4f}; divergences "
+            f"{len(dv)}, confident (both top-1 margins > 0.5 nat) {len(c)}"
         )
     for x in conf[:20]:
         print(
-            f"  divergence: request {x[0]} output {x[1]}: decoded {x[2]}, prefill top-1 {x[3]}, margins decode {x[4]} "
-            f"prefill {x[5]}"
+            f"  confident divergence: request {x[0]} output {x[1]}: decoded {x[2]}, prefill top-1 {x[3]}, margins "
+            f"decode {x[4]} prefill {x[5]}"
         )
     if not pool:
-        print("no decoded position to compare")
+        print("no position to compare")
         return 2
     mean, p99, mx = stats(pool)
     ok = mean <= 0.03 and p99 <= 0.3 and not conf
     print(
-        f"pool: {len(pool)} positions, mean {mean:.4f}, p99 {p99:.4f}, max {mx:.4f}, confident divergences {len(conf)}"
+        f"pool: {len(pool)} positions over {len(free)} requests, mean {mean:.4f}, p99 {p99:.4f}, max {mx:.4f}; "
+        f"divergences {ndiv}, confident {len(conf)}"
     )
     print(
         f"C3L statistic (bars: mean <= 0.03, p99 <= 0.3, no confident divergence; the needle is separate): "
