@@ -1,4 +1,4 @@
-"""kernels/gqa_decode256.py, the head_dim-256 decode attention route (models/gqa.py, TRNRT_QWEN_ATTN256=1).
+"""kernels/gqa_decode256.py, the head_dim-256 decode attention route (models/gqa.py, TRNRT_QWEN_ATTN256_DECODE=1).
 
 - emulate (fp32) is models/gqa.py's decode arithmetic with its bias.
 - Semantics (needs_nkilib): nkilib's own torch reference of attention_tkg (attention_tkg_torch_ref, use_pos_id, block KV)
@@ -170,3 +170,44 @@ def test_the_decode_form_runs_the_route_and_qwen_drops_the_bias(monkeypatch):
     assert calls == [((B, 2, hd), (B, hd), True, positions.tolist(), ps, hd**-0.5)]
     assert out["kernel"][1] == (1, 1, 1, 1) and out["torch"][1] == (B, 1, 1, L)
     assert (out["kernel"][0] - out["torch"][0]).abs().max().item() < 1e-4
+
+
+def test_the_decode_route_is_off_by_default_and_has_its_own_knob(monkeypatch):
+    import importlib
+
+    from trnrt.models import gqa
+
+    class M:
+        fp8_max, page_size = None, 256
+
+    class L:
+        spec, nkv, nh = type("S", (), {"head_dim": 256})(), 1, 3
+
+    monkeypatch.delenv("TRNRT_QWEN_ATTN256_DECODE", raising=False)
+    monkeypatch.setenv("TRNRT_QWEN_ATTN256_PREFILL", "1")  # the other route's knob does not open this one
+    try:
+        assert importlib.reload(gqa).ATTN256_DECODE is False
+        assert gqa.decode256_takes(M(), L(), torch.device("meta"), 8, 128) is False
+        monkeypatch.setenv("TRNRT_QWEN_ATTN256_DECODE", "1")
+        assert importlib.reload(gqa).ATTN256_DECODE is True
+        assert gqa.decode256_takes(M(), L(), torch.device("meta"), 8, 128) is True
+        assert gqa.decode256_takes(M(), L(), torch.device("cpu"), 8, 128) is False
+    finally:
+        monkeypatch.undo()
+        importlib.reload(gqa)
+
+
+def test_every_qwen38_bucket_and_rung_takes_the_routes():
+    """The qwen38 build's shapes (trnrt/__main__.py) against both routes' rules: every decode bucket on every decode page
+    rung (P x page a multiple of 256, so each LNC 2 half of the prior is a multiple of 128), every prefill bucket on the
+    page size (whole 128-token blocks). A build whose shapes a route refused would fall back to the torch form silently."""
+    from trnrt import __main__ as cli
+    from trnrt.kernels import gqa_prefill256 as gp
+
+    c = cli.engine_config(["--model", "m", "--preset", "qwen38"])
+    dev = torch.device("meta")
+    for B in c.resolved_decode_batch_buckets():
+        for P in c.page_buckets:
+            assert gd.takes(dev, 256, 1, 3, c.page_size, B, P), (B, P)
+    for C in c.resolved_prefill_token_buckets():
+        assert gp.takes(dev, 256, 1, c.page_size, C), C

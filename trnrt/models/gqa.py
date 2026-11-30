@@ -20,10 +20,11 @@ The batch forms, told apart by the block table: decode table [B, P], bias [B, 1,
 token each); chunk table [P], bias [1, 1, C, L], x [C, H] (one sequence). bias is 0 for visible keys and -1e30 for
 masked ones.
 
-Head-dim-256 kernel routes (opt-in): with TRNRT_QWEN_ATTN256=1 in the environment when this module is first imported, the
-chunk form of a layer the kernel takes (prefill256_takes: on a device, head_dim 256, one KV head a rank, a bf16 cache)
-runs its attention as kernels/gqa_prefill256.py, which masks by position and reads the cache segment by segment; and the
-decode form (decode256_takes) as kernels/gqa_decode256.py, which reads the block-table cache directly. Neither needs the
+Head-dim-256 kernel routes (opt-in, each its own knob, read once when this module is first imported): with
+TRNRT_QWEN_ATTN256_PREFILL=1 the chunk form of a layer the kernel takes (prefill256_takes: on a device, head_dim 256, one KV
+head a rank, a bf16 cache) runs its attention as kernels/gqa_prefill256.py, which masks by position and reads the cache
+segment by segment; with TRNRT_QWEN_ATTN256_DECODE=1 the decode form (decode256_takes) runs as kernels/gqa_decode256.py,
+which reads the block-table cache directly. Neither needs the
 bias (models/qwen3_5.py then hands the layers a placeholder for it) or a gather of the rung. The decode route has not
 been run on a device.
 """
@@ -38,13 +39,15 @@ from torch import nn
 
 from .config import AttnSpec
 
-ATTN256 = os.environ.get("TRNRT_QWEN_ATTN256") == "1"  # read once: the opt-in NKI route of the head_dim-256 attention
+# read once: the opt-in NKI routes of the head_dim-256 attention, prefill and decode apart (each gated on its own device run)
+ATTN256_PREFILL = os.environ.get("TRNRT_QWEN_ATTN256_PREFILL") == "1"
+ATTN256_DECODE = os.environ.get("TRNRT_QWEN_ATTN256_DECODE") == "1"
 
 
 def prefill256_takes(model, layer, device: torch.device, C: int) -> bool:
     """Whether a chunk of C rows of this attention layer runs kernels/gqa_prefill256.py: the opt-in is set, the cache
     is bf16 (no fp8 scales: model.fp8_max None) and the kernel takes the shapes."""
-    if not ATTN256 or getattr(model, "fp8_max", None) is not None:
+    if not ATTN256_PREFILL or getattr(model, "fp8_max", None) is not None:
         return False
     from ..kernels import gqa_prefill256
 
@@ -54,7 +57,7 @@ def prefill256_takes(model, layer, device: torch.device, C: int) -> bool:
 def decode256_takes(model, layer, device: torch.device, B: int, P: int) -> bool:
     """Whether a decode step of B rows over P pages of this attention layer runs kernels/gqa_decode256.py: the opt-in is
     set, the cache is bf16 and the kernel takes the shapes."""
-    if not ATTN256 or getattr(model, "fp8_max", None) is not None:
+    if not ATTN256_DECODE or getattr(model, "fp8_max", None) is not None:
         return False
     from ..kernels import gqa_decode256
 

@@ -140,7 +140,7 @@ def attend(q, k, v, k_cache, v_cache, table, positions, page_size: int, scale: f
         raise RuntimeError("the head_dim-256 decode attention kernel needs the nki package (the Neuron venv)")
     if COMPILER != NKILIB_COMPILER:
         raise RuntimeError(f"gqa_decode256: neuronx-cc {COMPILER}, but this route was checked against the nkilib bundled "
-                           f"with {NKILIB_COMPILER}; unset TRNRT_QWEN_ATTN256 or re-check the kernel")
+                           f"with {NKILIB_COMPILER}; unset TRNRT_QWEN_ATTN256_DECODE or re-check the kernel")
     B, H, _ = q.shape
     qr, kr, vr, tbl, pos, mask = prepare(q, k, v, table, positions, scale)
     nb = k_cache.shape[0] // page_size

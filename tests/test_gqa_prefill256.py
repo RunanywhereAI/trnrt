@@ -1,4 +1,4 @@
-"""kernels/gqa_prefill256.py, the head_dim-256 prefill attention route (models/gqa.py, TRNRT_QWEN_ATTN256=1).
+"""kernels/gqa_prefill256.py, the head_dim-256 prefill attention route (models/gqa.py, TRNRT_QWEN_ATTN256_PREFILL=1).
 
 - The wrapper's operands (prepare: the block-aligned shift, the page table in 128-token blocks, the null-block tail) fed
   to a torch model of attention_segmented_cte's contract (reference) give the route's result (emulate), at aligned and
@@ -125,12 +125,13 @@ def test_the_route_is_off_by_default(monkeypatch):
     class L:
         spec, nkv = type("S", (), {"head_dim": 256})(), 1
 
-    monkeypatch.delenv("TRNRT_QWEN_ATTN256", raising=False)
+    monkeypatch.delenv("TRNRT_QWEN_ATTN256_PREFILL", raising=False)
+    monkeypatch.setenv("TRNRT_QWEN_ATTN256_DECODE", "1")  # the other route's knob does not open this one
     try:
-        assert importlib.reload(gqa).ATTN256 is False
+        assert importlib.reload(gqa).ATTN256_PREFILL is False
         assert gqa.prefill256_takes(M(), L(), torch.device("meta"), 4096) is False
-        monkeypatch.setenv("TRNRT_QWEN_ATTN256", "1")
-        assert importlib.reload(gqa).ATTN256 is True
+        monkeypatch.setenv("TRNRT_QWEN_ATTN256_PREFILL", "1")
+        assert importlib.reload(gqa).ATTN256_PREFILL is True
         assert gqa.prefill256_takes(M(), L(), torch.device("meta"), 4096) is True
         assert gqa.prefill256_takes(M(), L(), torch.device("cpu"), 4096) is False
         M.fp8_max = 448.0

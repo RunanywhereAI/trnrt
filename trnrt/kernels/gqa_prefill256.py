@@ -153,7 +153,7 @@ def attend(q, k_cache, v_cache, table, start, page_size: int, scale: float, null
         raise RuntimeError("the head_dim-256 prefill attention kernel needs the nki package (the Neuron venv)")
     if COMPILER != NKILIB_COMPILER:
         raise RuntimeError(f"gqa_prefill256: neuronx-cc {COMPILER}, but this route was checked against the "
-                           f"nkilib bundled with {NKILIB_COMPILER}; unset TRNRT_QWEN_ATTN256 or re-check the kernel")
+                           f"nkilib bundled with {NKILIB_COMPILER}; unset TRNRT_QWEN_ATTN256_PREFILL or re-check the kernel")
     C, H, D = q.shape
     qp, tbl, prior, take = prepare(q, table, start, page_size, scale, null_page)
     nb = k_cache.shape[0] // BLOCK
