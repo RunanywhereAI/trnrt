@@ -519,8 +519,8 @@ class Engram(nn.Module):
         MiB at the released size) made one graph take hours to compile."""
         w = self.wkv.weight.detach()
         n = self.hc * self.dim
-        self.wk_t = w[:n].t().contiguous().to(dtype)
-        self.wv_t = w[n:].t().contiguous().to(dtype)
+        self.wk_t = w[:n].cpu().t().contiguous().to(w.device, dtype)  # on the host: a Neuron device tensor refuses .contiguous()
+        self.wv_t = w[n:].cpu().t().contiguous().to(w.device, dtype)  # of a transposed slice ("Expected self.is_contiguous()")
         self.wkv.weight = nn.Parameter(w.new_empty(0, dtype=dtype), requires_grad=False)
 
     @property
