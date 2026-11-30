@@ -670,8 +670,11 @@ class Scheduler:
             if self._prefix_in_progress(req):
                 deferred.append(self.waiting.popleft())
                 continue
-            # Leave at least one token to compute: the step must produce logits.
+            # Leave at least one token to compute: the step must produce logits. Prompt logprobs need every row from the
+            # first one they score, so the cache may serve only the pages before it.
             limit = (req.num_tokens - 1) // ps
+            if req.prompt_logprob_rows is not None:
+                limit = min(limit, req.prompt_logprob_rows[0] // ps)
             match, kv_pages = self._match(req.token_ids, max_pages=limit)
             if self.host is not None:
                 match, kv_pages = self._restore(req, match, kv_pages, limit)
