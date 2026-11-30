@@ -565,17 +565,18 @@ def vocab_logits(
     vocabulary and all-reduced, in fp32 from the head's own dtype (fp32 in the reference) whatever the activations'
     dtype.
 
-    The shard is placed by a select over the shards, not by an index copy into zeros: each column is then its owner's
-    value plus exact zeros, and the shard is found by comparing `start_t` with `shard * rows` rather than by dividing.
-    A non-finite logit stays in its own column: the other shards' columns of its row are exact zeros."""
+    The shard is placed by a one-hot multiply over the shards (PlainDecoder._head's form), the form that ran right on
+    trn2 at 64 ranks: with the shard placed in zeros by an index copy, the all-reduced logits' max and log-sum-exp came
+    out above every rank's real logits on most rows, while the head's matmul alone was exact. The shard is found by
+    comparing `start_t` with `shard * rows` rather than by dividing. Each column is its owner's value plus exact zeros.
+    A non-finite local logit puts NaN in the other shards' columns of its own row (0 x inf), never in another row: the
+    all-reduce adds rows independently."""
     y = F.linear(x.to(weight.dtype).float(), weight.float())
     if all_reduce is None:
         return y
     n = -(-vocab // rows)  # shards
-    mine = (torch.arange(n, device=y.device) * rows == start_t).view(n, 1)  # [n, 1]: this rank's shard
-    # a select, not a multiply by a 0 / 1 mask: 0 * inf is NaN, and one non-finite local logit would turn the other
-    # ranks' columns of its row to NaN in the sum
-    full = torch.where(mine, y.unsqueeze(-2), torch.zeros_like(y).unsqueeze(-2)).reshape(*y.shape[:-1], n * rows)
+    mine = (torch.arange(n, device=y.device) * rows == start_t).to(y.dtype)  # [n] one-hot: this rank's shard
+    full = (y.unsqueeze(-2) * mine.view(n, 1)).reshape(*y.shape[:-1], n * rows)  # [..., n * rows], zeros elsewhere
     return all_reduce(full)[..., :vocab]
 
 
