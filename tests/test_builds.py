@@ -106,10 +106,34 @@ EXPECTED = {
     },
     "balanced": BALANCED,
     "throughput": {**BALANCED, "decode_batch_buckets": (16, 24), "kv_cache_gb": 5.25},
+    # Qwen3.8-27B: tp 8 (its 4 KV and 16 key heads), its own 262,144-token context, a bf16 KV cache
+    "qwen38": {
+        **COMMON,
+        "tp": 8,
+        "max_model_len": 262_144,
+        "kv_cache_dtype": "auto",
+        "prefill_page_buckets": (128, 1024),
+        "max_num_seqs": 16,
+        "max_running": 8,
+        "decode_batch_buckets": (1, 2, 4, 8),
+        "page_buckets": (128, 512, 1024),
+        "kv_cache_gb": 8.0,
+        "state_checkpoints": 16,
+        "state_seats": 8,
+        "state_spec_seats": None,
+        "spec_method": None,
+        "spec_max_batch": 0,
+        "plain_decode": True,
+        "host_cache_gb": 4.0,
+        "host_cache_ckpt_frac": 0.5,
+        "host_cache_batch": False,
+        "host_cache_save_once": False,
+        "pool_ascending": False,
+    },
 }
 # The recurrent-state pool's rows: the scratch row, the seats' rows (1 + spec_k for a seat that speculates), the
 # checkpoint rows and the zero row.
-STATE_ROWS = {"latency": 34, "balanced": 50, "throughput": 50}
+STATE_ROWS = {"latency": 34, "balanced": 50, "throughput": 50, "qwen38": 26}
 
 
 @pytest.fixture(autouse=True)
@@ -125,8 +149,8 @@ def _diff(a: EngineConfig, b: EngineConfig) -> dict:
     return {f.name: getattr(b, f.name) for f in dataclasses.fields(a) if getattr(a, f.name) != getattr(b, f.name)}
 
 
-def test_the_builds_are_three():
-    assert sorted(cli.PRESETS) == ["balanced", "latency", "throughput"]
+def test_the_builds_are_glm_flashs_three_and_one_per_family():
+    assert sorted(cli.PRESETS) == ["balanced", "latency", "qwen38", "throughput"]
     assert sorted(cli.BUILD_FIELDS) == sorted(cli.PRESETS)
     assert cli.DEFAULT_PRESET == "balanced"
 
@@ -169,13 +193,29 @@ def test_the_kda_routes_of_each_build():
         "latency": True,
         "balanced": False,
         "throughput": False,
+        "qwen38": False,
     }
     for f in ("mhc_seam", "shell_mix_row_split", "state_ckpt_mid_export"):
         assert {n: cli.BUILD_FIELDS[n][f] for n in cli.PRESETS} == {
             "latency": False,
             "balanced": False,
             "throughput": True,
+            "qwen38": False,
         }, f
+
+
+def test_a_family_build_runs_none_of_glm_flashs_kernel_routes():
+    """qwen38's engine, on the device, takes no DSA row classes or other GLM-5.3-Flash route: with balanced's, a Qwen
+    engine on a NeuronCore was refused at start ("dsa_row_classes: B 16 is not a decode bucket")."""
+    c = _cfg("--preset", "qwen38")
+    assert (c.dsa_row_classes, c.dsa_rowsplit_layout, c.kda_shell, c.mhc_seam, c.dsa_slots_pipe_rows) == (
+        "",
+        "",
+        False,
+        False,
+        0,
+    )
+    assert c.tp == 8 and c.max_model_len == 262_144 and c.kv_cache_dtype == "auto"
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))
@@ -424,6 +464,7 @@ def test_the_docs_document_the_builds():
         "--preset latency",
         "--preset balanced",
         "--preset throughput",
+        "--preset qwen38",
         "--preset auto",
         "--users",
         "--max-running",

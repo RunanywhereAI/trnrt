@@ -144,6 +144,30 @@ PRESETS: dict[str, dict] = {
     },
 }
 PRESETS["throughput"] = {**PRESETS["balanced"], "decode_buckets": (16, 24), "kv_cache_gb": 5.25}
+# qwen38: Qwen3.8-27B (models/qwen3_5.py). Its tensor parallelism must divide both its 4 KV heads (of 24 query heads) and
+# its 16 Gated DeltaNet key heads, so at most 8: one engine per 8 logical NeuronCores, 8 engines a box (`serve --engines
+# 8`). The context is the model's own 262,144 tokens, the KV cache bf16 (16 KiB a token a rank). None of GLM-5.3-Flash's
+# kernel routes apply (QWEN_BUILD_FIELDS below). Decode buckets 1-8: eight engines carry a box's users at up to 8 each.
+PRESETS["qwen38"] = {
+    **_NO_SPEC,
+    "tp": 8,
+    "max_model_len": 262_144,
+    "page_size": 256,
+    "kv_cache_dtype": "auto",
+    "kv_cache_gb": 8.0,
+    "max_num_seqs": 16,
+    "max_running": 8,
+    "decode_buckets": (1, 2, 4, 8),
+    "page_buckets": (128, 512, 1024),
+    "prefill_page_buckets": (128, 1024),
+    "state_checkpoints": 16,
+    "state_seats": 8,
+    "host_cache_gb": 4.0,
+    "host_cache_ckpt_frac": 0.5,
+    "host_cache_batch": False,
+    "host_cache_save_once": False,
+    "pool_ascending": False,
+}
 # The build with no --preset (and no --users): every argument default below is its value.
 DEFAULT_PRESET = "balanced"
 # auto: the build for the expected users per engine (--users N), by band: (build, fewest users, most users or None).
@@ -215,6 +239,22 @@ BUILD_FIELDS: dict[str, dict] = {
         "dsa_row_classes": "24:2x24+2x16+4x12+16x6",
         "dsa_row_classes_cw": True,
         "dsa_rowsplit_layout": "24:2x24+4x6",
+    },
+    # A model of another family runs none of GLM-5.3-Flash's DSA or KDA kernel routes: every one off.
+    "qwen38": {
+        "kda_shell": False,
+        "mhc_seam": False,
+        "shell_mix_row_split": False,
+        "state_ckpt_mid_export": False,
+        "dsa_topk_rowsplit_big": False,
+        "dsa_cp_fail_trip": False,
+        "dsa_cp_fail_attn_trip": False,
+        "dsa_slots_pipe_rows": 0,
+        "sp_gather_direct": False,
+        "dsa_drop_unread_o_dec": False,
+        "dsa_row_classes": "",
+        "dsa_row_classes_cw": False,
+        "dsa_rowsplit_layout": "",
     },
 }
 
