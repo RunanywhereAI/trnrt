@@ -437,6 +437,52 @@ def state_checkpoint_rows(ecfg: EngineConfig) -> int:
     return ecfg.state_checkpoints if ecfg.state_checkpoints is not None else 2 * ecfg.max_num_seqs
 
 
+def graph_rows(kind: str, args) -> int:
+    """The query rows of a graph call, as a model's extra_compiler_args takes them: decode B (input_ids [B]), verify B x Q
+    (input_ids [B, Q]), prefill C (the first argument: input_ids [C] of the prep graph, h [C, ...] of the layer runs and
+    the post graph), other the first tensor argument's leading size."""
+    t = next((a for a in args if isinstance(a, torch.Tensor)), None)
+    if t is None or t.dim() == 0:
+        return 1
+    return t.numel() if kind == "verify" else int(t.shape[0])
+
+
+def piece_kind(model):
+    """The kind of each graph _piecewise compiles: the decode call (forward_decode), the verify call (forward_extend), and
+    otherwise a prefill call's prep, layer runs or post."""
+    def kind(f) -> str:
+        if f == model.forward_decode:
+            return "decode"
+        if f == getattr(model, "forward_extend", None):
+            return "verify"
+        return "prefill"
+
+    return kind
+
+
+def model_compile(hook, compile_with, kind_of):
+    """compile_(f) for a model with extra neuronx-cc arguments per graph, hook = model.extra_compiler_args(kind, rows) ->
+    tuple of arguments, appended after the platform's and the model type's (neuronx_cc_args). kind is "prefill",
+    "decode", "verify" or "other" (kind_of(f)), rows the call's graph_rows. The compile options are fixed when a function
+    is compiled, so f is compiled on its first call, once per distinct argument tuple (compile_with(f, extra)), and
+    every later call with that tuple runs the same compiled function. A model whose hook returns () for a graph compiles
+    it exactly as before, so its compile keys do not move."""
+    def compile_(f):
+        kind = kind_of(f)
+        made: dict = {}
+
+        def call(*args, **kw):
+            extra = tuple(hook(kind, graph_rows(kind, args)))
+            fn = made.get(extra)
+            if fn is None:
+                fn = made[extra] = compile_with(f, list(extra))
+            return fn(*args, **kw)
+
+        return call
+
+    return compile_
+
+
 class ModelRunner:
     def __init__(self, model, mcfg: ModelConfig, ecfg: EngineConfig, num_pages: int, device: torch.device,
                  kv_heads: int | None = None, model_path: str | None = None):
@@ -566,9 +612,21 @@ class ModelRunner:
             if vargs:  # the whole-call verify graph's own compile function: no decode or prefill key moves
                 opts_v = dict(opts, options={"compiler_args": neuronx_cc_args(kv_dtype, fp8_weights) + vargs})
                 compile_verify = lambda f: torch.compile(f, **opts_v)  # noqa: E731
+            compile_pieces = None
+            hook = getattr(model, "extra_compiler_args", None)
+            if hook is not None:  # a model family's own arguments per graph (model_compile); GLM-5.3-Flash has none
+                cc = neuronx_cc_args(kv_dtype, fp8_weights)
+
+                def with_args(base):
+                    return lambda f, extra: torch.compile(f, **dict(opts, options={"compiler_args": base + extra}))
+
+                compile_pieces = model_compile(hook, with_args(cc), piece_kind(model))
+                compile_ = model_compile(hook, with_args(cc), lambda f: "other")
+                if vargs:
+                    compile_verify = model_compile(hook, with_args(cc + vargs), lambda f: "verify")
         else:
             compile_ = lambda f: f  # noqa: E731
-            compile_verify = None
+            compile_verify = compile_pieces = None
         # Every compiled callable counts its launches against one bound (LaunchBound); outside torch.compile, so no
         # traced graph changes. Host and meta outputs are not counted.
         bound = self.launch_bound = LaunchBound()
@@ -583,7 +641,7 @@ class ModelRunner:
         def counted(c):
             return None if c is None else (lambda f: bound.counted(c(f)))
 
-        compile_, compile_verify = counted(compile_), counted(compile_verify)
+        compile_, compile_verify, compile_pieces = counted(compile_), counted(compile_verify), counted(compile_pieces)
         # Linear-attention layers: their recurrent state per running request (engine/state_pool.py),
         # passed to decode / prefill as a trailing state_slot argument.
         self.state = None
@@ -606,7 +664,7 @@ class ModelRunner:
             # At least 4 pairs: a 2-row copy of a 18.6 MB row measured 4.5 ms against 1.2 ms for 4 rows and 2.1 ms for
             # 8 (SDK 2.32, bf16), the same trap as the one-row write in linear_attn._write_rows.
             self.copy_buckets = _pow2_ladder(4, max(4, ecfg.max_num_seqs))
-        self._decode, self._prefill, self._extend = _piecewise(model, compile_, ecfg.piecewise_moe_group,
+        self._decode, self._prefill, self._extend = _piecewise(model, compile_pieces or compile_, ecfg.piecewise_moe_group,
                                                                ecfg.piecewise_prefill_moe_group, compile_verify)
         self._hidden: dict[str, torch.Tensor] = {}  # a call's final hidden states, kept on the device for the MTP pass
         self._hidden_c: dict[str, int] = {}  # a prefill call's hidden stash -> that call's row bucket C

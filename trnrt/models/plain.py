@@ -446,6 +446,13 @@ class PlainDecoder(nn.Module):
         h, attn = self.prep_decode(input_ids, positions, block_table, context_lens, board, read)
         return self._head(self._final(self._run_layers(h, positions, slot_mapping, attn, state_slot)))
 
+    # -- compiler arguments ----------------------------------------------------------------------
+    def extra_compiler_args(self, kind: str, rows: int) -> tuple[str, ...]:
+        """neuronx-cc arguments a graph of this model takes after the platform's and the model type's
+        (engine/model_runner.py model_compile): kind is "prefill", "decode", "verify" or "other", rows the call's query
+        rows (graph_rows). None by default, so every graph compiles, and is keyed, as before; a family overrides it."""
+        return ()
+
 
 class _LayerView:
     """A layer's static attributes plus the tensors passed in as graph inputs (models/decoder.py _LayerView)."""
