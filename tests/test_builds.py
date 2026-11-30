@@ -160,6 +160,7 @@ EXPECTED = {
     # prefill chunks, bf16 KV, a state checkpoint per seat, no host tier
     "dsv41": {
         **COMMON,
+        "moe_kernel": "xla",
         "tp": 64,
         "page_size": 32,
         "max_model_len": 4096,

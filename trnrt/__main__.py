@@ -213,6 +213,9 @@ PRESETS["glm53"] = {
 # hits resume from state checkpoints: one per seat. No host tier: nothing it holds needs one at this context.
 PRESETS["dsv41"] = {
     **_NO_SPEC,
+    # its routed experts as the XLA path's dense slots (models/dsv41_model.py MoE): this port has no NKI expert path yet,
+    # and the engine refuses moe_kernel "nki" for it, which is the default on a NeuronCore
+    "moe_kernel": "xla",
     "tp": 64,
     "max_model_len": 4096,
     "page_size": 32,
