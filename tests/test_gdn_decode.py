@@ -178,6 +178,9 @@ def test_the_route_is_off_by_default_and_off_on_the_cpu(monkeypatch):
         assert importlib.reload(gdn).GDN_DECODE_KERNEL is True
         assert gdn.decode_kernel_takes(SPEC, torch.zeros(4, 8), 2, 6) is False  # set, but on the CPU
         assert gdn.decode_kernel_takes(SPEC, torch.zeros(4, 8, device="meta"), 2, 6) is True
+        assert gdn.decode_kernel_takes(SPEC, torch.zeros(2, 8, device="meta"), 2, 6) is True
+        one = torch.zeros(1, 8, device="meta")
+        assert gdn.decode_kernel_takes(SPEC, one, 2, 6) is False  # B 1 keeps the torch form
     finally:
         monkeypatch.undo()
         importlib.reload(gdn)
