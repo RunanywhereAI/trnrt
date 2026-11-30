@@ -264,7 +264,7 @@ Each row names the build that measured it ([builds](../benchmarks/README.md#buil
 
 *trn2 ÷ GPU compares tokens per $ at the same concurrency. `latency-golden`: MTP speculation (k = 2) at InferenceX's
 reference acceptance length, 2.519 (the benchmark mode, `--spec-synth-al`); trn2's real acceptance on SPEED-Bench coding
-is 2.20, 0.87 of it. H200 runs EAGLE (k = 5) at InferenceX's golden acceptance length, 3.60. trn2 was not measured at 2,
+is 2.20, 0.87 of it (measured for 0.2.0, not re-measured on 25 Nov). H200 runs EAGLE (k = 5) at InferenceX's golden acceptance length, 3.60. trn2 was not measured at 2,
 6, 7 or 12 users on this repository.*
 
 ### 8K/1K fixed-length, MTP off on every system
@@ -309,7 +309,8 @@ With trn2's real acceptance (the `latency` build; about 2.2 accepted tokens per 
 
 - **Metric:** total tokens per $ = tokens per second per accelerator × 3,600 ÷ price per accelerator-hour. P90
   interactivity = 1000 ÷ the P90 time per output token in milliseconds, as InferenceX scores it. For AgentX that time is
-  end to end, so it includes the wait for the first token.
+  AIPerf's inter-token latency, a request's time after its first token ÷ its tokens after the first, so the wait for the
+  first token is not in it (`benchmarks/agentx/score.py`; the first-token times are reported on their own).
 - **trn2, AgentX:** agentx-harness 1.0.12 (installed with `benchmarks/agentx/constraints.txt`), the canonical workload,
   one hour per point. The harness ran on a separate CPU machine (a c7i.48xlarge), pinned to 48 logical CPUs (24 cores).
   One engine on half the box, with the other half idle and a fresh server per point.
@@ -327,9 +328,10 @@ With trn2's real acceptance (the `latency` build; about 2.2 accepted tokens per 
   `latency-golden` returns text that is not the model's (its drafts are not verified), so it has no accuracy score;
   `latency` is the same build with real acceptance.
 - **H200, AgentX:** InferenceX PR #4719, sweep run 42052004518 (2-32 users) and run 41968542163 (1 user).
-- **H100, AgentX:** InferenceX PR #4717, run 42026135483 (1-10 users, with HiCache) and run 41310662894 (12-32 users, the
-  only H100 MTP points past 10 users; prefix-cache hit 7-13% there). Both runs use MTP speculation as that PR configures
-  it, at InferenceX's golden acceptance length.
+- **H100, AgentX:** InferenceX PR #4717, run 42026135483 (1-10 users: no KV offload at 1 and 2, HiCache at 4-10) and
+  run 41310662894 (12-32 users, the only H100 MTP points past 10 users; prefix-cache hit 7-13% there). Both runs use MTP
+  speculation as that PR configures it, at InferenceX's golden acceptance length.
+- **KV cache:** FP8 on trn2; the H100 and H200 AgentX recipes keep it in BF16 (`kv-cache-dtype: bfloat16`).
 - **GPUs, 8K/1K:** the sweeps of InferenceX PRs #4926 and #4927 (MTP off) and #4913 and #4914 (MTP on).
 - GPU numbers are from InferenceX's public runs. This page reports no accuracy score for them, and we did not check them.
 

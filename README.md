@@ -73,8 +73,8 @@ weights and are priced at AWS's Capacity Block list prices.
 | 24 | `throughput` | 0.87× | **5.17×** | 11.5 / 78.7 |
 | 32 | `throughput` | 0.81× | **4.95×** | 10.7 / 50.1 |
 
-**Where we're behind.** Each trn2 user is slower: P90 interactivity (end to end, the wait for the first token included)
-is 10.7-66.3 tok/s per user against H200's 50.1-272 (at 1-8 users both at synthetic golden acceptance). At 24 and 32
+**Where we're behind.** Each trn2 user is slower: P90 interactivity (1 / the P90 inter-token latency, as InferenceX
+plots it; the wait for the first token is not in it) is 10.7-66.3 tok/s per user against H200's 50.1-272 (at 1-8 users both at synthetic golden acceptance). At 24 and 32
 users H200 delivers more tokens per dollar (0.81-0.87×), and on the 8K/1K fixed-length recipe, which has no prefix
 reuse, trn2 delivers 0.89-1.00× H200's at 1-8 users and 0.52-0.82× at 16-64. Where a decode step's time goes is in
 [docs/RESULTS.md](docs/RESULTS.md#where-a-decode-steps-time-goes).
