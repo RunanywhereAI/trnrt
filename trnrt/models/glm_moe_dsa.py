@@ -258,13 +258,22 @@ def route(cfg: GlmMoeDsaConfig, layer, x: torch.Tensor):
     the sum of a group's two best choice scores) and weighted by the uncorrected score, normalised over the k chosen
     and scaled by routed_scaling_factor (GlmMoeDsaTopkRouter.forward)."""
     scores = F.linear(x.float(), layer.router.float()).sigmoid()
-    choice = scores + layer.router_bias
     E, G = cfg.num_experts, cfg.n_group
-    group_scores = choice.view(-1, G, E // G).topk(2, dim=-1)[0].sum(dim=-1)
-    group_idx = torch.topk(group_scores, k=cfg.topk_group, dim=-1, sorted=False)[1]
-    group_mask = torch.zeros_like(group_scores).scatter_(1, group_idx, 1)
-    keep = group_mask.unsqueeze(-1).expand(-1, G, E // G).reshape(-1, E).bool()
-    ids = torch.topk(choice.masked_fill(~keep, float("-inf")), k=cfg.num_experts_per_tok, dim=-1, sorted=False)[1]
+    # A device top-k over NaN or -inf can return ids outside [0, E): a padded row's NaN scores would then fault the
+    # expert gather. So NaN and -inf become the lowest fp32 value (the dtype the top-k runs in), the masked groups
+    # take it too, and the ids are clamped. The constants are tensors of the scores' dtype: a Python float meeting a
+    # tensor in a traced graph can lower through f64, which neuronx-cc refuses. Rows with finite scores are unchanged.
+    lo = scores.new_full((), torch.finfo(scores.dtype).min)
+    choice = scores + layer.router_bias
+    choice = torch.where((choice != choice) | (choice < lo), lo, choice)  # NaN != NaN; -inf < lowest finite
+    if G > 1:  # group-limited routing; with one group (GLM-5.3: n_group 1) every expert is in it, so no group step
+        group_scores = choice.view(-1, G, E // G).topk(2, dim=-1)[0].sum(dim=-1)
+        group_idx = torch.topk(group_scores, k=cfg.topk_group, dim=-1, sorted=False)[1].clamp(0, G - 1)
+        group_mask = torch.zeros_like(group_scores).scatter_(1, group_idx, 1)
+        keep = group_mask.unsqueeze(-1).expand(-1, G, E // G).reshape(-1, E).bool()
+        choice = torch.where(keep, choice, lo)
+    ids = torch.topk(choice, k=cfg.num_experts_per_tok, dim=-1, sorted=False)[1]
+    ids = ids.clamp(0, E - 1)
     w = scores.gather(1, ids)
     if cfg.norm_topk_prob:
         w = w / (w.sum(dim=-1, keepdim=True) + 1e-20)
