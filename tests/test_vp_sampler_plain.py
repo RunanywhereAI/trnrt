@@ -46,8 +46,19 @@ def run(path, sp, knob: bool, monkeypatch):
         return real(self, *a)
 
     monkeypatch.setattr(plain.PlainDecoder, "_sample_vp", spy)
-    eng = LLMEngine(EngineConfig(model_path=path, device="cpu", dtype=torch.float32, page_size=4, num_pages=128,
-                                 max_num_seqs=3, max_model_len=128, max_prefill_tokens=8, tp=2))
+    eng = LLMEngine(
+        EngineConfig(
+            model_path=path,
+            device="cpu",
+            dtype=torch.float32,
+            page_size=4,
+            num_pages=128,
+            max_num_seqs=3,
+            max_model_len=128,
+            max_prefill_tokens=8,
+            tp=2,
+        )
+    )
     try:
         g = torch.Generator().manual_seed(2)
         ps = [torch.randint(2, 128, (n,), generator=g).tolist() for n in (5, 17, 11)]
@@ -57,10 +68,14 @@ def run(path, sp, knob: bool, monkeypatch):
     return out, bool(calls)
 
 
-@pytest.mark.parametrize("sp", [
-    SamplingParams(temperature=0.0, max_new_tokens=8, ignore_eos=True, logprobs=2),
-    SamplingParams(temperature=0.8, top_k=20, top_p=0.9, seed=1234, max_new_tokens=8, ignore_eos=True, logprobs=2),
-], ids=["greedy", "top-k-top-p"])
+@pytest.mark.parametrize(
+    "sp",
+    [
+        SamplingParams(temperature=0.0, max_new_tokens=8, ignore_eos=True, logprobs=2),
+        SamplingParams(temperature=0.8, top_k=20, top_p=0.9, seed=1234, max_new_tokens=8, ignore_eos=True, logprobs=2),
+    ],
+    ids=["greedy", "top-k-top-p"],
+)
 def test_the_shard_sampler_samples_as_the_full_vocabulary(tiny, sp, monkeypatch):
     with monkeypatch.context() as mp:
         off, used_off = run(tiny, sp, False, mp)

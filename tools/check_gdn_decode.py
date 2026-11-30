@@ -63,8 +63,9 @@ def kda_slots(slots: torch.Tensor, R: int, m: int) -> torch.Tensor:
     """slots of B rows of H heads as kda_decode's B m rows of 2 heads (m = H / 2): row b is rows b m .. b m + m - 1."""
     rows = torch.arange(m, dtype=torch.int32)
     rd, wr = slots[0].view(-1, 1), slots[1].view(-1, 1)
-    return torch.stack([torch.where(rd < R, rd * m + rows, torch.full_like(rd * m, R * m)).reshape(-1),
-                        (wr * m + rows).reshape(-1)]).to(torch.int32)
+    return torch.stack(
+        [torch.where(rd < R, rd * m + rows, torch.full_like(rd * m, R * m)).reshape(-1), (wr * m + rows).reshape(-1)]
+    ).to(torch.int32)
 
 
 def widen(q: torch.Tensor, G: int, m: int) -> torch.Tensor:
@@ -83,14 +84,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--calls", type=int, default=16, help="calls in one chain graph (>= 16 for the gate)")
     ap.add_argument("--plant-call", type=int, default=11, help="the call whose input the plant moves")
     ap.add_argument("--plant-on", choices=("v", "q"), default="v", help="the input the plant moves")
-    ap.add_argument("--plant-ulps", type=int, default=4096, help="ulps the plant moves one element by. 4096 (2^-11 "
-                    "relative) because smaller plants sit at fp32's rounding edge on this chain: on a trn2 core (30 Nov), "
-                    "1 ulp on q vanished (q e is a matmul's stationary operand, which the device rounds) and 1 ulp on v "
-                    "showed at some later calls and rounded away at others (k delta^T adds ~5e-9 to state entries ~0.05)")
+    ap.add_argument(
+        "--plant-ulps",
+        type=int,
+        default=4096,
+        help="ulps the plant moves one element by. 4096 (2^-11 "
+        "relative) because smaller plants sit at fp32's rounding edge on this chain: on a trn2 core (30 Nov), "
+        "1 ulp on q vanished (q e is a matmul's stationary operand, which the device rounds) and 1 ulp on v "
+        "showed at some later calls and rounded away at others (k delta^T adds ~5e-9 to state entries ~0.05)",
+    )
     ap.add_argument("--key-heads", type=int, default=2)
     ap.add_argument("--heads", type=int, default=6, help="value heads a rank")
-    ap.add_argument("--tol", type=float, default=1e-4, help="single calls: largest difference from the emulation, "
-                    "as a share of the largest output")
+    ap.add_argument(
+        "--tol",
+        type=float,
+        default=1e-4,
+        help="single calls: largest difference from the emulation, as a share of the largest output",
+    )
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
     HK, H = args.key_heads, args.heads
@@ -124,14 +134,16 @@ def main(argv: list[str] | None = None) -> int:
     def gdn_call(pool, slots, q, k, v, g, beta):
         ident = torch.eye(128, dtype=torch.float32, device=q.device)  # in the graph, as decode_step builds it
         spl = {"spl": 1} if grid == 2 and q.shape[0] >= 2 else {}  # decode_step's rule
-        return wrap_nki(gd.gdn_decode_kernel)[grid](pool=pool, slots=slots, q=q, k=k, v=v, g=g, beta=beta,
-                                                    ident=ident, rev=gd.REV, **spl)
+        return wrap_nki(gd.gdn_decode_kernel)[grid](
+            pool=pool, slots=slots, q=q, k=k, v=v, g=g, beta=beta, ident=ident, rev=gd.REV, **spl
+        )
 
     def kda_call(pool, slots, q, k, v, g, beta):
         ident = torch.eye(128, dtype=torch.float32, device=q.device)  # in the graph, as decode_step builds it
         spl = {"spl": 1} if grid == 2 else {}  # kda_decode.decode_step's rule (platform.LNC_SPLIT names it)
-        return wrap_nki(kd.kda_decode_kernel)[grid](pool=pool, slots=slots, q=q, k=k, v=v, g=g, beta=beta,
-                                                    ident=ident, rev=kd.REV, **spl)
+        return wrap_nki(kd.kda_decode_kernel)[grid](
+            pool=pool, slots=slots, q=q, k=k, v=v, g=g, beta=beta, ident=ident, rev=kd.REV, **spl
+        )
 
     failed = no_result = False
 
@@ -153,8 +165,10 @@ def main(argv: list[str] | None = None) -> int:
         finite = bool(torch.isfinite(o[real]).all() and torch.isfinite(p).all())
         ok = finite and so <= args.tol and sp <= args.tol
         failed |= not ok
-        print(f"single rows {B}: first call {time.time() - t0:.0f} s; output {so:.2e}, state {sp:.2e} of the largest "
-              f"(tol {args.tol:g}); finite {finite} -> {'ok' if ok else 'FAIL'}")
+        print(
+            f"single rows {B}: first call {time.time() - t0:.0f} s; output {so:.2e}, state {sp:.2e} of the largest "
+            f"(tol {args.tol:g}); finite {finite} -> {'ok' if ok else 'FAIL'}"
+        )
 
     # 2. the chains
     def chain(call, pool, slots, qs, ks, vs, gs, betas, to_kda: bool):
@@ -195,10 +209,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             gf = torch.compile(g_chain, **opts)
             kf = torch.compile(k_chain, **opts)
-            for arm, f, ins in (("G", gf, (pool0, slots, qs, ks, vs, gs, betas)),
-                                ("G2", gf, (pool0, slots, qs, ks, vs, gs, betas)),
-                                ("P", gf, (pool0, slots, qp, ks, vp, gs, betas)),
-                                ("K", kf, (pool0.view(R * m, 2, D, D), ks_, kq, kk, vs, kg, kb))):
+            for arm, f, ins in (
+                ("G", gf, (pool0, slots, qs, ks, vs, gs, betas)),
+                ("G2", gf, (pool0, slots, qs, ks, vs, gs, betas)),
+                ("P", gf, (pool0, slots, qp, ks, vp, gs, betas)),
+                ("K", kf, (pool0.view(R * m, 2, D, D), ks_, kq, kk, vs, kg, kb)),
+            ):
                 o, p = f(*(t.clone().to(dev) for t in ins))
                 res[arm] = (o.cpu(), p.cpu().view(R, H, D, D))
         except Exception as e:  # noqa: BLE001
@@ -214,24 +230,31 @@ def main(argv: list[str] | None = None) -> int:
             moved = i == 0 or not torch.equal(og[i], og[i - 1])
             per_call.append(fin and big > 1e-3 and moved)
         live = all(per_call)
-        same = {a: all(torch.equal(res[a][0][i], og[i]) for i in range(n)) and torch.equal(res[a][1][rows], pg[rows])
-                for a in ("G2", "K")}
+        same = {
+            a: all(torch.equal(res[a][0][i], og[i]) for i in range(n)) and torch.equal(res[a][1][rows], pg[rows])
+            for a in ("G2", "K")
+        }
         pc = args.plant_call
         plant_ok = all(torch.equal(res["P"][0][i], og[i]) for i in range(pc)) and all(
-            not torch.equal(res["P"][0][i], og[i]) for i in range(pc, n))
+            not torch.equal(res["P"][0][i], og[i]) for i in range(pc, n)
+        )
         pattern = "".join("=" if torch.equal(res["P"][0][i], og[i]) else "x" for i in range(n))
         first_k = next((i for i in range(n) if not torch.equal(res["K"][0][i], og[i])), None)
         ok = live and same["G2"] and same["K"] and plant_ok
         failed |= not ok
-        print(f"chain rows {B} x {n} calls ({time.time() - t0:.0f} s): every call finite, non-trivial and moved {live} "
-              f"(largest |o| first / last {og[0].abs().max().item():.3g} / {og[-1].abs().max().item():.3g}); "
-              f"G == G2 {same['G2']}; G == K (kda_decode reference) {same['K']}"
-              f"{'' if first_k is None else f' (first differing call {first_k})'}; "
-              f"plant ({args.plant_ulps} ulp on {args.plant_on}) at call {pc}: equal before, differ from it {plant_ok} "
-              f"[P vs G by call: {pattern}] -> {'ok' if ok else 'FAIL'}")
+        print(
+            f"chain rows {B} x {n} calls ({time.time() - t0:.0f} s): every call finite, non-trivial and moved {live} "
+            f"(largest |o| first / last {og[0].abs().max().item():.3g} / {og[-1].abs().max().item():.3g}); "
+            f"G == G2 {same['G2']}; G == K (kda_decode reference) {same['K']}"
+            f"{'' if first_k is None else f' (first differing call {first_k})'}; "
+            f"plant ({args.plant_ulps} ulp on {args.plant_on}) at call {pc}: equal before, differ from it {plant_ok} "
+            f"[P vs G by call: {pattern}] -> {'ok' if ok else 'FAIL'}"
+        )
         if not same["K"]:
-            print(f"  G vs K: largest output difference {share(og, res['K'][0]):.2e} of the largest output, "
-                  f"state {share(pg[rows], res['K'][1][rows]):.2e}")
+            print(
+                f"  G vs K: largest output difference {share(og, res['K'][0]):.2e} of the largest output, "
+                f"state {share(pg[rows], res['K'][1][rows]):.2e}"
+            )
 
     print("NO-RESULT" if no_result else ("FAIL" if failed else "PASS"))
     return 2 if no_result else (1 if failed else 0)

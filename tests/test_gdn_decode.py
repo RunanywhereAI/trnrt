@@ -149,7 +149,9 @@ def test_the_kernel_has_no_psum_accumulation_group():
     """Every matmul is a lone start (accumulate=False): kda_decode's first form lost a started term on trn2."""
     src = inspect.getsource(gd)
     span = src[src.index(KERNEL_SPAN[0]) : src.index(KERNEL_SPAN[1])]
-    assert span.count("nisa.nc_matmul(") == 8  # the matvecs, the outer product, the q / k and g transposes, -beta, q . k
+    assert (
+        span.count("nisa.nc_matmul(") == 8
+    )  # the matvecs, the outer product, the q / k and g transposes, -beta, q . k
     assert "accumulate=True" not in span and "accumulate=(" not in span
     assert span.count("accumulate=False") == span.count("nisa.nc_matmul(")
 
@@ -187,8 +189,14 @@ def test_the_decode_form_hands_the_kernel_q_and_k_per_key_head(monkeypatch):
     the kernel's emulation, so the output and rec_state agree with the torch form. Dropping the route fails here."""
     from tests import qwen3_5_util as U
 
-    hf_cfg = U.text_config(layer_types=["linear_attention"], linear_num_key_heads=2, linear_num_value_heads=6,
-                           linear_key_head_dim=128, linear_value_head_dim=128, hidden_size=256)
+    hf_cfg = U.text_config(
+        layer_types=["linear_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=6,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        hidden_size=256,
+    )
     model, layer = U.one_layer_model(hf_cfg)
     U.randomize(layer, seed=3)
     g = torch.Generator().manual_seed(3)
@@ -227,8 +235,20 @@ def test_the_decode_form_hands_the_kernel_q_and_k_per_key_head(monkeypatch):
 
 
 @needs_nki
-@pytest.mark.parametrize(("grid", "B", "HK", "H"), [(2, 16, 2, 6), (2, 8, 2, 6), (2, 5, 2, 6), (2, 2, 2, 6), (1, 1, 2, 6),
-                                                    (1, 7, 2, 6), (2, 6, 1, 3), (2, 4, 4, 12), (1, 3, 1, 2)])
+@pytest.mark.parametrize(
+    ("grid", "B", "HK", "H"),
+    [
+        (2, 16, 2, 6),
+        (2, 8, 2, 6),
+        (2, 5, 2, 6),
+        (2, 2, 2, 6),
+        (1, 1, 2, 6),
+        (1, 7, 2, 6),
+        (2, 6, 1, 3),
+        (2, 4, 4, 12),
+        (1, 3, 1, 2),
+    ],
+)
 def test_nki_simulator_matches_emulation(monkeypatch, grid, B, HK, H):
     """grid 2 with spl 1: each program runs its half of the rows (B >= 2, decode_step's rule). The served shape is
     Hk 2 / H 6 (tp 8); H 3 and 12 (tp 16 / tp 4) and H 2 (kda_decode's ring case) check the generalised ring."""
@@ -257,10 +277,16 @@ def as_kda_rows(pool, slots, q, k, v, g, beta):
     B, G, m = q.shape[0], H // q.shape[1], H // 2
     rows = torch.arange(m, dtype=torch.int32)
     rd, wr = slots[0].view(B, 1), slots[1].view(B, 1)
-    kslots = torch.stack([torch.where(rd < R, rd * m + rows, torch.full_like(rd * m, R * m)).reshape(-1),
-                          (wr * m + rows).reshape(-1)]).to(torch.int32)
-    ops = (q.repeat_interleave(G, 1).reshape(B * m, 2, D), k.repeat_interleave(G, 1).reshape(B * m, 2, D),
-           v.reshape(B * m, 2, D), g.unsqueeze(-1).expand(B, H, D).reshape(B * m, 2, D), beta.reshape(B * m, 2))
+    kslots = torch.stack(
+        [torch.where(rd < R, rd * m + rows, torch.full_like(rd * m, R * m)).reshape(-1), (wr * m + rows).reshape(-1)]
+    ).to(torch.int32)
+    ops = (
+        q.repeat_interleave(G, 1).reshape(B * m, 2, D),
+        k.repeat_interleave(G, 1).reshape(B * m, 2, D),
+        v.reshape(B * m, 2, D),
+        g.unsqueeze(-1).expand(B, H, D).reshape(B * m, 2, D),
+        beta.reshape(B * m, 2),
+    )
     return (pool.view(R * m, 2, D, D), kslots, *(t.contiguous() for t in ops))
 
 
@@ -295,11 +321,13 @@ def test_nki_simulator_equals_kda_decode_on_its_rows(monkeypatch, grid, B):
     extra = {} if grid == 1 else {"spl": 1}
     gk = gd.gdn_decode_kernel if grid == 1 else gd.gdn_decode_kernel[2]
     kk = kd.kda_decode_kernel if grid == 1 else kd.kda_decode_kernel[2]
-    o, p = nki.simulate(gk)(pool=pool.clone(), slots=slots, q=q, k=k, v=v, g=g, beta=beta, ident=torch.eye(128),
-                            rev=gd.REV, **extra)
+    o, p = nki.simulate(gk)(
+        pool=pool.clone(), slots=slots, q=q, k=k, v=v, g=g, beta=beta, ident=torch.eye(128), rev=gd.REV, **extra
+    )
     kp, ks, kq, kk_, kv, kg, kb = as_kda_rows(pool.clone(), slots, q, k, v, g, beta)
-    ko, kpool = nki.simulate(kk)(pool=kp, slots=ks, q=kq, k=kk_, v=kv, g=kg, beta=kb, ident=torch.eye(128),
-                                 rev=kd.REV, **extra)
+    ko, kpool = nki.simulate(kk)(
+        pool=kp, slots=ks, q=kq, k=kk_, v=kv, g=kg, beta=kb, ident=torch.eye(128), rev=kd.REV, **extra
+    )
     o, p = torch.as_tensor(o), torch.as_tensor(p)
     ko, kpool = torch.as_tensor(ko).reshape(o.shape), torch.as_tensor(kpool).reshape(p.shape)
     real = keep.nonzero().flatten()

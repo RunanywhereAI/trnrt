@@ -59,11 +59,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--page-size", type=int, default=256)
     ap.add_argument("--pool", type=int, default=2048, help="pages in the cache (the qwen38 build's 8 GiB a rank)")
     ap.add_argument("--heads", type=int, default=3, help="query heads a rank (Qwen3.8-27B at tp 8)")
-    ap.add_argument("--mid", type=int, default=4096 + 37, help="an unaligned start past a few pages; the aligned start "
-                    "below it (a multiple of 128) runs too, so the shift's cost compares at the same prior")
+    ap.add_argument(
+        "--mid",
+        type=int,
+        default=4096 + 37,
+        help="an unaligned start past a few pages; the aligned start "
+        "below it (a multiple of 128) runs too, so the shift's cost compares at the same prior",
+    )
     ap.add_argument("--deep", type=int, default=200_000 + 37, help="a start deep in the context (largest rung)")
-    ap.add_argument("--tol", type=float, default=0.05, help="largest difference from the emulation, as a share of the "
-                    "largest output (a loose guard: this run measures the error the tolerance is registered from)")
+    ap.add_argument(
+        "--tol",
+        type=float,
+        default=0.05,
+        help="largest difference from the emulation, as a share of the "
+        "largest output (a loose guard: this run measures the error the tolerance is registered from)",
+    )
     ap.add_argument("--reps", type=int, default=5, help="timed calls after the first")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--chain", action="store_true", help="the chain gate (see the module docstring)")
@@ -74,8 +84,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--plant-call", type=int, default=11)
     ap.add_argument("--bar", type=float, default=1.550e-2, help="registered: 2 E, E = 7.752e-3 (ATT256-C3, 30 Nov)")
     ap.add_argument("--plant-target", type=float, default=1.938e-2, help="registered: 2.5 E, inside (2 E, 3 E)")
-    ap.add_argument("--plant-max", type=float, default=2.326e-2, help="registered: 3 E; a planted call measured at or "
-                    "beyond it is a VOID plant (NO-RESULT), not a result")
+    ap.add_argument(
+        "--plant-max",
+        type=float,
+        default=2.326e-2,
+        help="registered: 3 E; a planted call measured at or beyond it is a VOID plant (NO-RESULT), not a result",
+    )
     args = ap.parse_args(argv)
     ps, H = args.page_size, args.heads
 
@@ -104,10 +118,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"device setup: {type(e).__name__}: {e}")
         print("NO-RESULT")
         return 2
-    print(f"grid {platform.nki_grid()} (LNC); H {H}, D {D}, page {ps}, pool {args.pool} pages; compiler pin "
-          f"{gp.NKILIB_COMPILER}")
-    opts = {"backend": canonical_neuron_backend(), "fullgraph": True, "dynamic": False,
-            "options": {"compiler_args": neuronx_cc_args(torch.bfloat16, False)}}
+    print(
+        f"grid {platform.nki_grid()} (LNC); H {H}, D {D}, page {ps}, pool {args.pool} pages; compiler pin "
+        f"{gp.NKILIB_COMPILER}"
+    )
+    opts = {
+        "backend": canonical_neuron_backend(),
+        "fullgraph": True,
+        "dynamic": False,
+        "options": {"compiler_args": neuronx_cc_args(torch.bfloat16, False)},
+    }
     scale = D**-0.5
     if args.chain:
         return chain(args, dev, opts, g, scale)
@@ -124,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
         table = perm[:P].clone()
         for C in args.chunks:
             starts = [0, args.mid // 128 * 128, args.mid]
-            if P == max(args.pages) and C == min(args.chunks):
+            if max(args.pages) == P and min(args.chunks) == C:
                 starts.append(args.deep)
             starts = [s for s in starts if s + C <= P * ps]
             try:
@@ -157,21 +177,30 @@ def main(argv: list[str] | None = None) -> int:
                 neutral = torch.equal(o, o2)
                 ok = finite and neutral and err <= args.tol
                 failed |= not ok
-                print(f"C {C} P {P} start {s}: first call {first:.0f} s, {wall * 1e3:.2f} ms a call; error {err:.3e} of "
-                      f"the largest output; finite {finite}; neutral recompile bitwise {neutral} -> {'ok' if ok else 'FAIL'}",
-                      flush=True)
+                print(
+                    f"C {C} P {P} start {s}: first call {first:.0f} s, {wall * 1e3:.2f} ms a call; error {err:.3e} of "
+                    f"the largest output; finite {finite}; neutral recompile bitwise {neutral} -> {'ok' if ok else 'FAIL'}",
+                    flush=True,
+                )
     print("NO-RESULT" if no_result else ("FAIL" if failed else "PASS"))
     return 2 if no_result else (1 if failed else 0)
 
 
 def chain(args, dev, opts, g, scale: float) -> int:
     """--chain (see the module docstring)."""
-    n, C, H, ps, P, pc = args.chain_calls, args.chain_chunk, args.heads, args.page_size, args.chain_pages, args.plant_call
+    n, C, H, ps, P, pc = (
+        args.chain_calls,
+        args.chain_chunk,
+        args.heads,
+        args.page_size,
+        args.chain_pages,
+        args.plant_call,
+    )
     if not 1 <= pc < n:
         raise SystemExit("--plant-call must be in 1 .. --chain-calls - 1")
     N = args.chain_pool * ps
     starts = [37 + 1531 * i for i in range(n)]
-    if max(starts) + C > P * ps or P >= args.chain_pool:
+    if max(starts) + C > P * ps or args.chain_pool <= P:
         raise SystemExit("the starts must fit the table, and the table the pool (page 0 is the null page)")
     tables = torch.stack([torch.randperm(args.chain_pool - 1, generator=g)[:P] + 1 for _ in range(n)])
     pos = torch.tensor(starts).unsqueeze(1) + torch.arange(C)
@@ -228,8 +257,12 @@ def chain(args, dev, opts, g, scale: float) -> int:
     def share(a, b):
         return (a.float() - b).abs().max().item() / max(b.abs().max().item(), 1e-30)
 
-    live = all(bool(torch.isfinite(og[i]).all()) and og[i].abs().max().item() > 1e-3
-               and (i == 0 or not torch.equal(og[i], og[i - 1])) for i in range(n))
+    live = all(
+        bool(torch.isfinite(og[i]).all())
+        and og[i].abs().max().item() > 1e-3
+        and (i == 0 or not torch.equal(og[i], og[i - 1]))
+        for i in range(n)
+    )
     same = {a: all(torch.equal(x[i], og[i]) for x in (r[0],) for i in range(n)) for a, r in (("G2", G2), ("T", T))}
     errs = [share(og[i], emulate_call(i)) for i in range(n)]
     within = all(e <= args.bar for e in errs)
@@ -248,17 +281,27 @@ def chain(args, dev, opts, g, scale: float) -> int:
     pattern = "".join("=" if torch.equal(op[i], og[i]) else "x" for i in range(n))
     planted = share(op[pc], emulate_call(pc))  # P's planted call against the emulation of its unplanted inputs
     void = planted >= args.plant_max  # beyond 3 E: the plant was not subtle, so it proves nothing (re-run smaller)
-    plant_ok = (pattern == "=" * pc + "x" * (n - pc) and planted > args.bar and torch.equal(qp[pc], qg[pc])
-                and torch.equal(vp[pc], vg[pc]))
+    plant_ok = (
+        pattern == "=" * pc + "x" * (n - pc)
+        and planted > args.bar
+        and torch.equal(qp[pc], qg[pc])
+        and torch.equal(vp[pc], vg[pc])
+    )
     ok = live and same["G2"] and same["T"] and within and plant_ok
-    print(f"chain C {C} x {n} calls (starts {starts[0]} .. {starts[-1]}, table {P} pages, {time.time() - t0:.0f} s): every "
-          f"call finite, non-trivial and moved {live} (largest |o| first / last {og[0].abs().max().item():.3g} / "
-          f"{og[-1].abs().max().item():.3g}); G == G2 {same['G2']}; G == T (neutral recompile) {same['T']}")
-    print(f"  G vs emulate by call (bar {args.bar:.3e}): {' '.join(f'{e:.2e}' for e in errs)} -> max {max(errs):.3e} "
-          f"{'within' if within else 'BEYOND'}")
-    print(f"  plant at call {pc}: host-induced share {induced:.3e} (target {args.plant_target:.3e}); P vs G by call "
-          f"[{pattern}]; P's call {pc} vs emulate {planted:.3e} {'>' if planted > args.bar else '<='} bar -> "
-          f"{'VOID (at or beyond --plant-max)' if void else ('ok' if plant_ok else 'FAIL')}")
+    print(
+        f"chain C {C} x {n} calls (starts {starts[0]} .. {starts[-1]}, table {P} pages, {time.time() - t0:.0f} s): every "
+        f"call finite, non-trivial and moved {live} (largest |o| first / last {og[0].abs().max().item():.3g} / "
+        f"{og[-1].abs().max().item():.3g}); G == G2 {same['G2']}; G == T (neutral recompile) {same['T']}"
+    )
+    print(
+        f"  G vs emulate by call (bar {args.bar:.3e}): {' '.join(f'{e:.2e}' for e in errs)} -> max {max(errs):.3e} "
+        f"{'within' if within else 'BEYOND'}"
+    )
+    print(
+        f"  plant at call {pc}: host-induced share {induced:.3e} (target {args.plant_target:.3e}); P vs G by call "
+        f"[{pattern}]; P's call {pc} vs emulate {planted:.3e} {'>' if planted > args.bar else '<='} bar -> "
+        f"{'VOID (at or beyond --plant-max)' if void else ('ok' if plant_ok else 'FAIL')}"
+    )
     if void and live and same["G2"] and same["T"] and within:
         print("NO-RESULT")
         return 2

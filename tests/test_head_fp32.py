@@ -74,7 +74,9 @@ def test_head_runs_the_fp32_form_with_head_t(monkeypatch):
     monkeypatch.setattr(hf, "logits", stand_in)
     fp = model._head(h)
     assert calls == [((3, w.shape[1]), (w.shape[1], w.shape[0]))]
-    want = hf.emulate(h, model.head_t.t())  # the stand-in's arithmetic (fp32 BLAS order depends on the operand's layout)
+    want = hf.emulate(
+        h, model.head_t.t()
+    )  # the stand-in's arithmetic (fp32 BLAS order depends on the operand's layout)
     assert fp.dtype == torch.float32 and torch.equal(fp, want)
     assert torch.equal(bf16, F.linear(h, w).float()) and not torch.equal(bf16, fp)
     # vocab-parallel at one rank: the one-hot placement and the sum keep the fp32 values
@@ -98,7 +100,9 @@ def test_load_lays_out_head_t_only_with_the_knob_and_off_the_cpu(monkeypatch, tm
 
 
 @needs_nki
-@pytest.mark.parametrize(("grid", "T", "H", "V"), [(1, 1, 256, 1100), (2, 1, 256, 1100), (2, 8, 512, 2048), (1, 4, 384, 600)])
+@pytest.mark.parametrize(
+    ("grid", "T", "H", "V"), [(1, 1, 256, 1100), (2, 1, 256, 1100), (2, 8, 512, 2048), (1, 4, 384, 600)]
+)
 def test_nki_simulator_matches_emulation(monkeypatch, grid, T, H, V):
     import nki
 

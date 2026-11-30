@@ -44,7 +44,7 @@ def case(start, C=256, H=3, D=32, ps=256, pages=24, seed=0, dtype=torch.float32)
 
 
 def through_reference(q, k_cache, v_cache, table, start, ps, scale, prep=gp.prepare):
-    C, H, D = q.shape
+    _C, H, D = q.shape
     qp, tbl, prior, take = prep(q, table, start, ps, scale)
     nb = k_cache.shape[0] // gp.BLOCK
     o = gp.reference(qp, k_cache.reshape(nb, 1, gp.BLOCK, D), v_cache.reshape(nb, 1, gp.BLOCK, D), tbl, prior, H)
@@ -81,7 +81,7 @@ def test_three_plants_fail():
     want = gp.emulate(q, kc, vc, table, st, ps, scale)
 
     def no_shift(q_, table_, start_, ps_, scale_):  # the kernel run from the chunk's own (unaligned) start
-        qp, tbl, prior, take = gp.prepare(q_, table_, start_ - start_ % gp.BLOCK, ps_, scale_)
+        qp, tbl, _prior, take = gp.prepare(q_, table_, start_ - start_ % gp.BLOCK, ps_, scale_)
         return qp, tbl, start_.to(torch.int32).view(1, 1), take
 
     def unexpanded(q_, table_, start_, ps_, scale_):  # pages handed to the kernel as if they were blocks
@@ -102,7 +102,7 @@ def test_three_plants_fail():
 
 @pytest.mark.parametrize("start", range(0, 1024, 37))
 def test_every_prepared_prior_is_block_aligned(start):
-    q, kc, vc, table, st, ps = case(start, D=8)
+    q, _kc, _vc, table, st, ps = case(start, D=8)
     _, tbl, prior, take = gp.prepare(q, table, st, ps, 1.0)
     p, r = int(prior), int(take[0])
     assert p % gp.BLOCK == 0 and p + r == start and 0 <= r < gp.BLOCK
@@ -153,7 +153,7 @@ def test_the_chunk_form_runs_the_route_and_qwen_drops_the_bias(monkeypatch):
     U.randomize(layer, seed=5)
     assert layer.nkv == 1
     ps, pages, C, start = 4, 32, 8, 6
-    (kshape, vshape), = model.kv_shapes()
+    ((kshape, vshape),) = model.kv_shapes()
     model.bind_kv_cache([torch.zeros(pages * ps, *kshape)], [torch.zeros(pages * ps, *vshape)], ps)
     g = torch.Generator().manual_seed(6)
     layer.k_cache.copy_(torch.randn(layer.k_cache.shape, generator=g))
@@ -179,7 +179,7 @@ def test_the_chunk_form_runs_the_route_and_qwen_drops_the_bias(monkeypatch):
                 mp.setattr(gp, "attend", stand_in)
             layer.k_cache.copy_(k0)
             layer.v_cache.copy_(v0)
-            (bias, tbl), = model._attn_inputs(vis, table, (1, 1, C)).values()
+            ((bias, tbl),) = model._attn_inputs(vis, table, (1, 1, C)).values()
             out[route] = (gqa.attend(model, layer, x, positions, slot, tbl, bias), bias.shape)
     scale = layer.spec.head_dim**-0.5
     assert calls == [((C, 2, layer.spec.head_dim), True, start, ps, scale)]
@@ -202,9 +202,18 @@ def test_nki_simulator_matches_reference(monkeypatch, start):
     nb = kc.shape[0] // gp.BLOCK
     kb, vb = kc.reshape(nb, 1, gp.BLOCK, D), vc.reshape(nb, 1, gp.BLOCK, D)
     want = gp.reference(qp, kb, vb, tbl, prior, H).float()
-    got = nki.simulate(gp.gqa_prefill256_kernel)(q=qp, k_cache=kb, v_cache=vb, block_tables=tbl, prior_tokens=prior,
-                                                 block_size=gp.BLOCK, prior_seg_size=gp.SEGMENT, scale=1.0,
-                                                 num_q_heads=H, rev=gp.REV)
+    got = nki.simulate(gp.gqa_prefill256_kernel)(
+        q=qp,
+        k_cache=kb,
+        v_cache=vb,
+        block_tables=tbl,
+        prior_tokens=prior,
+        block_size=gp.BLOCK,
+        prior_seg_size=gp.SEGMENT,
+        scale=1.0,
+        num_q_heads=H,
+        rev=gp.REV,
+    )
     got = torch.as_tensor(got).float().reshape(want.shape)
     rows = take  # only the chunk's rows are defined by the contract
     err = (got[:, rows] - want[:, rows]).abs().max().item()

@@ -28,6 +28,7 @@ row is the request's own while concurrency <= the engine's seats (no request wai
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -41,7 +42,7 @@ DP_MEAN, DP_P99 = 0.03, 0.30
 DP_EPS = 1e-3  # relative slack for the fp32 subtraction of the log-sum-exp that turns logits into logprobs
 
 DUMP_MSG = "check_mixed_dump_state"  # the extra message _dump_worker teaches the ranks > 0
-_RANK = 0  # this process's tensor-parallel rank (set by _dump_worker in a spawned rank)
+_DUMP = {"rank": 0}  # this process's tensor-parallel rank (set by _dump_worker in a spawned rank)
 
 
 def _dump_rows(runner, d: str, tag: str, row: int) -> None:
@@ -50,19 +51,20 @@ def _dump_rows(runner, d: str, tag: str, row: int) -> None:
 
     runner._settle()  # every graph call launched on this rank has finished: a device read waits only for its own call
     st = runner.state
-    torch.save({"conv": [p[row].cpu().clone() for p in st.conv], "rec": [p[row].cpu().clone() for p in st.rec]},
-               os.path.join(d, f"{tag}.rank{_RANK}.pt"))
+    torch.save(
+        {"conv": [p[row].cpu().clone() for p in st.conv], "rec": [p[row].cpu().clone() for p in st.rec]},
+        os.path.join(d, f"{tag}.rank{_DUMP['rank']}.pt"),
+    )
 
 
 def _dump_worker(*args, **kw) -> None:
     """trnrt.engine.tp.worker_main in a spawned rank, with DUMP_MSG added to what its serve loop executes."""
-    global _RANK
     import torch
 
     from trnrt.engine import model_runner as mr
     from trnrt.engine import tp
 
-    _RANK = int(args[0])
+    _DUMP["rank"] = int(args[0])
     exec_ = mr.ModelRunner._exec
 
     def _exec(self, name, key, host_args):
@@ -93,10 +95,8 @@ class StateDump:
 
     def track(self, eng, live) -> None:
         for r in live:
-            try:
+            with contextlib.suppress(KeyError, IndexError):  # not admitted yet: no row
                 self.rows[r.rid] = eng.runner.state.row(r)
-            except (KeyError, IndexError):  # not admitted yet: no row
-                pass
 
     def finished(self, eng, idx: int, r, turn=None) -> None:
         if idx >= self.cap or r.rid not in self.rows:
@@ -110,14 +110,26 @@ class StateDump:
         t0 = time.time()
         while not all(os.path.exists(f) for f in want):
             if time.time() - t0 > 300:
-                raise RuntimeError(f"state dump {tag}: ranks missing after 300 s: {[f for f in want if not os.path.exists(f)]}")
+                raise RuntimeError(
+                    f"state dump {tag}: ranks missing after 300 s: {[f for f in want if not os.path.exists(f)]}"
+                )
             time.sleep(0.05)
-        self.index[tag] = {"index": idx, "row": row, "prompt_len": r.num_prompt, "output_len": len(r.output_ids),
-                           "turn": turn}
+        self.index[tag] = {
+            "index": idx,
+            "row": row,
+            "prompt_len": r.num_prompt,
+            "output_len": len(r.output_ids),
+            "turn": turn,
+        }
 
     def close(self, world: int) -> None:
         with open(os.path.join(self.d, "index.json"), "w") as f:
             json.dump({"world": world, "requests": self.index}, f, indent=1)
+
+
+def _read_json(path: str):
+    with open(path) as f:
+        return json.load(f)
 
 
 def compare_state(a_dir: str, b_dir: str) -> int:
@@ -125,7 +137,7 @@ def compare_state(a_dir: str, b_dir: str) -> int:
     rank and layer; per request, its largest rec difference. Report-only: exit 0 unless the dumps do not pair."""
     import torch
 
-    ia, ib = (json.load(open(os.path.join(x, "index.json"))) for x in (a_dir, b_dir))
+    ia, ib = (_read_json(os.path.join(x, "index.json")) for x in (a_dir, b_dir))
     if ia["world"] != ib["world"]:
         print(f"world {ia['world']} vs {ib['world']}: the dumps do not pair")
         return 2
@@ -139,15 +151,18 @@ def compare_state(a_dir: str, b_dir: str) -> int:
         for k in range(ia["world"]):
             a, b = (torch.load(os.path.join(x, f"{tag}.rank{k}.pt")) for x in (a_dir, b_dir))
             for kind in ("conv", "rec"):
-                for ta, tb in zip(a[kind], b[kind], strict=True):
-                    ta, tb = ta.float(), tb.float()
+                for xa, xb in zip(a[kind], b[kind], strict=True):
+                    ta, tb = xa.float(), xb.float()
                     rel = ((tb - ta).abs().max() / ta.abs().max().clamp_min(1e-30)).item()
                     worst[kind] = max(worst[kind], rel)
                     if kind == "rec":
                         per = max(per, rel)
         print(f"  {tag} (request {ia['requests'][tag]['index']}): rec {per:.3e}")
-    print(f"state: {len(tags)} requests paired; largest |b - a| / max |a|: rec {worst['rec']:.3e}, conv {worst['conv']:.3e}")
+    print(
+        f"state: {len(tags)} requests paired; largest |b - a| / max |a|: rec {worst['rec']:.3e}, conv {worst['conv']:.3e}"
+    )
     return 0
+
 
 # one passage of ordinary English (written for this check, about 1000 tokens)
 LONG_TEXT = (

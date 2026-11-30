@@ -41,9 +41,15 @@ def shape(s: str) -> tuple[int, int, int]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], allow_abbrev=False)
-    ap.add_argument("--shapes", type=shape, nargs="+",
-                    default=[shape(x) for x in ("1:5120:31040", "8:5120:31040", "1:6144:2420", "8:6144:2420", "8:4096:2020")])
-    ap.add_argument("--tol", type=float, default=1e-3, help="loose guard: this run measures the registered tolerance's input")
+    ap.add_argument(
+        "--shapes",
+        type=shape,
+        nargs="+",
+        default=[shape(x) for x in ("1:5120:31040", "8:5120:31040", "1:6144:2420", "8:6144:2420", "8:4096:2020")],
+    )
+    ap.add_argument(
+        "--tol", type=float, default=1e-3, help="loose guard: this run measures the registered tolerance's input"
+    )
     ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--chain", action="store_true")
@@ -51,7 +57,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--plant-call", type=int, default=11)
     ap.add_argument("--bar", type=float, default=None, help="registered: 2 E_head (required with --chain)")
     ap.add_argument("--plant-target", type=float, default=None, help="registered: 2.5 E_head")
-    ap.add_argument("--plant-max", type=float, default=None, help="registered: 3 E_head; at or beyond it the plant is VOID")
+    ap.add_argument(
+        "--plant-max", type=float, default=None, help="registered: 3 E_head; at or beyond it the plant is VOID"
+    )
     args = ap.parse_args(argv)
     if args.chain and None in (args.bar, args.plant_target, args.plant_max):
         ap.error("--chain needs --bar, --plant-target and --plant-max (the registered numbers)")
@@ -74,8 +82,12 @@ def main(argv: list[str] | None = None) -> int:
         print("NO-RESULT")
         return 2
     print(f"grid {platform.nki_grid()} (LNC); head_fp32 REV {hf.REV:#010x}")
-    opts = {"backend": canonical_neuron_backend(), "fullgraph": True, "dynamic": False,
-            "options": {"compiler_args": neuronx_cc_args(torch.bfloat16, False)}}
+    opts = {
+        "backend": canonical_neuron_backend(),
+        "fullgraph": True,
+        "dynamic": False,
+        "options": {"compiler_args": neuronx_cc_args(torch.bfloat16, False)},
+    }
     g = torch.Generator().manual_seed(args.seed)
 
     def share(a, b):
@@ -124,9 +136,12 @@ def main(argv: list[str] | None = None) -> int:
         finite, neutral = bool(torch.isfinite(o).all()), torch.equal(o, o2)
         ok = finite and neutral and err <= args.tol
         failed |= not ok
-        print(f"T {T} H {H} V {V}: first call {first:.0f} s, fp32 head {wall * 1e3:.3f} ms a call, bf16 head "
-              f"{wall_b * 1e3:.3f} ms; error vs fp32 {err:.3e} (bf16 head {err_b:.3e}); finite {finite}; neutral recompile "
-              f"bitwise {neutral} -> {'ok' if ok else 'FAIL'}", flush=True)
+        print(
+            f"T {T} H {H} V {V}: first call {first:.0f} s, fp32 head {wall * 1e3:.3f} ms a call, bf16 head "
+            f"{wall_b * 1e3:.3f} ms; error vs fp32 {err:.3e} (bf16 head {err_b:.3e}); finite {finite}; neutral recompile "
+            f"bitwise {neutral} -> {'ok' if ok else 'FAIL'}",
+            flush=True,
+        )
     print("NO-RESULT" if no_result else ("FAIL" if failed else "PASS"))
     return 2 if no_result else (1 if failed else 0)
 
@@ -164,8 +179,12 @@ def chain(args, dev, opts, g, share) -> int:
         print("NO-RESULT")
         return 2
     og, hg = G
-    live = all(bool(torch.isfinite(og[i]).all()) and og[i].abs().max().item() > 1e-3
-               and (i == 0 or not torch.equal(og[i], og[i - 1])) for i in range(n))
+    live = all(
+        bool(torch.isfinite(og[i]).all())
+        and og[i].abs().max().item() > 1e-3
+        and (i == 0 or not torch.equal(og[i], og[i - 1]))
+        for i in range(n)
+    )
     same = {k: all(torch.equal(r[0][i], og[i]) for i in range(n)) for k, r in (("G2", G2), ("T", Tt))}
     errs = [share(og[i], hf.emulate(hg[i], w)) for i in range(n)]
     within = all(e <= args.bar for e in errs)
@@ -201,13 +220,19 @@ def chain(args, dev, opts, g, share) -> int:
     void = planted >= args.plant_max
     plant_ok = pattern == "=" * pc + "x" * (n - pc) and planted > args.bar and torch.equal(hp[pc], hg[pc])
     ok = live and same["G2"] and same["T"] and within and plant_ok
-    print(f"chain T {T} H {H} V {V} x {n} calls ({time.time() - t0:.0f} s): every call finite, non-trivial and moved {live}; "
-          f"G == G2 {same['G2']}; G == T (neutral recompile) {same['T']}")
-    print(f"  G vs emulate by call (bar {args.bar:.3e}): {' '.join(f'{e:.2e}' for e in errs)} -> max {max(errs):.3e} "
-          f"{'within' if within else 'BEYOND'}")
-    print(f"  plant at call {pc}: host-induced share {induced:.3e} (target {args.plant_target:.3e}); P vs G by call "
-          f"[{pattern}]; P's call {pc} vs emulate {planted:.3e} -> "
-          f"{'VOID (at or beyond --plant-max)' if void else ('ok' if plant_ok else 'FAIL')}")
+    print(
+        f"chain T {T} H {H} V {V} x {n} calls ({time.time() - t0:.0f} s): every call finite, non-trivial and moved {live}; "
+        f"G == G2 {same['G2']}; G == T (neutral recompile) {same['T']}"
+    )
+    print(
+        f"  G vs emulate by call (bar {args.bar:.3e}): {' '.join(f'{e:.2e}' for e in errs)} -> max {max(errs):.3e} "
+        f"{'within' if within else 'BEYOND'}"
+    )
+    print(
+        f"  plant at call {pc}: host-induced share {induced:.3e} (target {args.plant_target:.3e}); P vs G by call "
+        f"[{pattern}]; P's call {pc} vs emulate {planted:.3e} -> "
+        f"{'VOID (at or beyond --plant-max)' if void else ('ok' if plant_ok else 'FAIL')}"
+    )
     if void and live and same["G2"] and same["T"] and within:
         print("NO-RESULT")
         return 2

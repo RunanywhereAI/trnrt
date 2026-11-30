@@ -56,8 +56,16 @@ def engine(path, **kw):
     from trnrt.config import EngineConfig
     from trnrt.engine.engine import LLMEngine
 
-    base = {"model_path": path, "device": "cpu", "dtype": torch.float32, "page_size": 4, "num_pages": 128,
-            "max_num_seqs": 3, "max_model_len": 128, "max_prefill_tokens": 8}
+    base = {
+        "model_path": path,
+        "device": "cpu",
+        "dtype": torch.float32,
+        "page_size": 4,
+        "num_pages": 128,
+        "max_num_seqs": 3,
+        "max_model_len": 128,
+        "max_prefill_tokens": 8,
+    }
     base.update(kw)
     return LLMEngine(EngineConfig(**base))
 
@@ -91,7 +99,8 @@ def test_every_rank_dumps_its_own_heads_paired_by_request(cm, tiny, tmp_path, ca
     a, b = str(tmp_path / "a"), str(tmp_path / "b")
     live0 = run(cm, tiny, a)
     run(cm, tiny, b)
-    idx = json.load(open(os.path.join(a, "index.json")))
+    with open(os.path.join(a, "index.json")) as f:
+        idx = json.load(f)
     assert idx["world"] == 2 and sorted(idx["requests"]) == ["req0000", "req0001", "req0002"]
     assert [idx["requests"][t]["index"] for t in sorted(idx["requests"])] == [0, 1, 2]
     for t, e in idx["requests"].items():
