@@ -754,8 +754,8 @@ record = _load("bench_record", B / "record.py")
 def test_a_result_names_no_machine():
     s = record.scrub(
         {
-            "url": "http://10.1.2.3:8000/v1/chat/completions",
-            "log": "client on 172.31.0.9 wrote /home/someone/runs/agentx-c8/profile_export.jsonl.",
+            "url": "http://127.0.0.2:8000/v1/chat/completions",
+            "log": "client on 127.0.0.9 wrote /home/someone/runs/agentx-c8/profile_export.jsonl.",
             "tokenizer_id": "/models/GLM-5.3-Flash",
             "lnl": "2.11.0.1.0.1284+f49d8626",
             "neuronx_cc": "2.27.5334.0",
@@ -788,7 +788,7 @@ def test_a_result_keeps_the_neuron_runtime_versions(tmp_path):
     (tmp_path / "v.json").write_text(json.dumps(versions))
     out = tmp_path / "result.json"
     argv = ["--point", "agentx-c16", "--score", str(score), "--versions", str(tmp_path / "v.json")]
-    assert record.main([*argv, "--note", "client at 10.0.0.7", "--out", str(out)]) == 0
+    assert record.main([*argv, "--note", "client at 127.0.0.7", "--out", str(out)]) == 0
     r = json.loads(out.read_text())
     assert r["versions"] == versions
     assert r["note"] == "client at <ip>"  # everywhere else an address is still scrubbed
