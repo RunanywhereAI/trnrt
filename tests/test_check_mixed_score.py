@@ -63,6 +63,7 @@ def runs(cm, tmp_path_factory):
             {
                 "prompt_len": len(p),
                 "output_ids": r.output_ids,
+                "text": "",
                 "logprobs": [[lp, list(map(int, i)), list(map(float, v))] for lp, i, v in r.logprobs],
             }
             for p, r in zip(prompts, eng.generate(prompts, sp), strict=True)
@@ -72,7 +73,7 @@ def runs(cm, tmp_path_factory):
         eng.close()
     fp, sp_ = d / "free.json", d / "scored.json"
     fp.write_text(json.dumps({"requests": free}))
-    sp_.write_text(json.dumps({"requests": scored}))
+    sp_.write_text(json.dumps({"forced": str(fp), "requests": scored}))
     return str(fp), str(sp_), free, scored
 
 
@@ -82,7 +83,22 @@ def test_a_free_run_scored_by_the_prefill_passes(cm, runs, capsys):
     assert "prompt_rows" in scored[1] and len(scored[1]["prompt_rows"]["lp"]) == 19 and "prompt_rows" not in scored[0]
     assert cm.compare_plp(fp, sp_, page=4, rungs=(4, 8, 32)) == 0
     out = capsys.readouterr().out
-    assert out.strip().splitlines()[-1].endswith("PASS") and "confident divergences 0" in out
+    assert out.strip().splitlines()[-1].endswith("PASS") and "confident 0" in out
+
+
+def test_its_pool_is_compares(cm, runs, capsys):
+    """The registered statistics are --compare's teacher-forced pool: --compare-plp's pooled mean and p99 equal
+    --compare FREE SCORED's on the same pair."""
+    import re
+
+    fp, sp_, _, _ = runs
+    got: dict = {}
+    cm.compare(fp, sp_, out=got)
+    capsys.readouterr()
+    cm.compare_plp(fp, sp_, page=4, rungs=(4, 8, 32))
+    pool = next(ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("pool:"))
+    mean, p99 = (float(x) for x in re.search(r"mean ([0-9.e-]+), p99 ([0-9.e-]+)", pool).groups())
+    assert abs(mean - got["mean"]) < 5e-5 and abs(p99 - got["p99"]) < 5e-5, (pool, got)
 
 
 def test_a_logprob_shift_fails_the_mean_and_p99(cm, runs, tmp_path):
@@ -110,4 +126,4 @@ def test_a_confident_divergence_fails_alone(cm, runs, tmp_path, capsys):
     p.write_text(json.dumps({"requests": bad}))
     q.write_text(json.dumps({"requests": s}))
     assert cm.compare_plp(str(p), str(q), page=4, rungs=(4, 8, 32)) == 1
-    assert "confident divergences 1" in capsys.readouterr().out
+    assert "confident 1" in capsys.readouterr().out
