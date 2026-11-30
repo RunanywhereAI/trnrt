@@ -357,18 +357,55 @@ def hc_comb(
     return comb
 
 
+# hc_collapse / hc_expand above this many rows (a prefill chunk) sum one stream at a time; at or below it (a decode step
+# of at most 16 rows) they keep the broadcast form. Both accumulate in fp32 and differ only in the order of a four-term
+# sum.
+HC_LEAN_ROWS = 512
+
+
+def _rows(t: torch.Tensor) -> int:
+    """Rows of a [..., hc, D] stream tensor (static under tracing)."""
+    n = 1
+    for d in t.shape[:-2]:
+        n *= int(d)
+    return n
+
+
 def hc_collapse(h: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
-    """Collapse the streams h [..., hc, dim] into one sublayer input: sum over n of pre_mix[n] * h[n].
+    """Collapse the streams h [..., hc, dim] into one sublayer input: sum over n of pre_mix[n] * h[n], in fp32. Above
+    HC_LEAN_ROWS rows it is accumulated one stream at a time, so no [..., hc, dim] fp32 product exists (see hc_expand).
 
     `pre_mix` is the SHIFTED weight, the previous sublayer's `pre` (see the module docstring), and is required."""
-    return torch.sum(pre_mix.unsqueeze(-1) * h.float(), dim=-2).to(h.dtype)
+    if _rows(h) <= HC_LEAN_ROWS:
+        return torch.sum(pre_mix.unsqueeze(-1) * h.float(), dim=-2).to(h.dtype)
+    acc = pre_mix[..., 0:1] * h[..., 0, :].float()
+    for n in range(1, h.shape[-2]):
+        acc = acc + pre_mix[..., n : n + 1] * h[..., n, :].float()
+    return acc.to(h.dtype)
 
 
 def hc_expand(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
     """Spread a sublayer output x [..., dim] back over the streams: stream n = post[n] * x + sum over m of comb[m, n] *
-    residual[m]."""
-    y = post.unsqueeze(-1) * x.unsqueeze(-2) + torch.sum(comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=-3)
-    return y.to(x.dtype)
+    residual[m], in fp32.
+
+    Above HC_LEAN_ROWS rows the sum over m is accumulated one stream at a time. Written as one broadcast it materializes
+    [..., hc, hc, dim] fp32: 640 MiB a call at 2,048 rows of the released width, twice a layer, which was most of the
+    14.3 GB a 4-layer prefill graph spilled on a Neuron device, and loading that graph cost every rank ~10 GiB of host
+    memory. The lean form keeps the broadcast form's association (the sum over m, then the post term), so the values
+    agree to the last bit or within a few fp32 ulps."""
+    if _rows(residual) <= HC_LEAN_ROWS:
+        y = post.unsqueeze(-1) * x.unsqueeze(-2) + torch.sum(comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=-3)
+        return y.to(x.dtype)
+    # one output stream at a time from [..., dim] rows: no temporary wider than one stream
+    hc = residual.shape[-2]
+    rf = [residual[..., m, :].float() for m in range(hc)]
+    outs = []
+    for n in range(hc):
+        acc = comb[..., 0, n : n + 1] * rf[0]
+        for m in range(1, hc):
+            acc = acc + comb[..., m, n : n + 1] * rf[m]
+        outs.append((post[..., n : n + 1] * x + acc).to(x.dtype))
+    return torch.stack(outs, dim=-2)
 
 
 # ----------------------------------------------------------------------------------- router

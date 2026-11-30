@@ -7,6 +7,8 @@ the CPU arithmetic are what that measurement assumed).
 - Engram's n-gram ids are hashed on the host (the model's host_ids) and reach the graphs as ngram_ids; the engine steps
   the model without overlap, so every input token is on the host when its ids are hashed.
 - Engram's key and value are two products with weights transposed at load, never a split of one product.
+- above 512 rows (a prefill chunk) the mHC collapse and expand sum one stream at a time, with no [rows, hc, hc, dim]
+  temporary; a decode step keeps the broadcast form.
 - every graph compiles with -O1 after the platform's arguments, and a prefill graph with the 30M instruction limit too
   (the model's extra_compiler_args, applied by the runner per graph kind and rows); a model without the hook, or whose
   hook returns nothing, compiles every graph with the arguments it had.
@@ -314,3 +316,48 @@ def test_the_hook_sees_the_graph_kind_and_its_rows_and_compiles_once_per_argumen
         fn(torch.zeros(b))
     assert asked == [("decode", b) for b in (1, 2, 4, 2, 1)] and made == [[], ["-O1"]]
     assert graph_rows("verify", (torch.zeros(4, 3),)) == 12 and graph_rows("prefill", (torch.zeros(1024, 8),)) == 1024
+
+
+# ------------------------------------------------------------------------------------------------ lean mHC
+def _mhc_inputs(rows, hc=4, D=64, dtype=torch.float32):
+    g = torch.Generator().manual_seed(rows)
+    return (
+        torch.randn(1, rows, hc, D, generator=g).to(dtype),  # the streams
+        torch.rand(1, rows, hc, generator=g),  # pre
+        torch.randn(1, rows, D, generator=g).to(dtype),  # a sublayer's output
+        2 * torch.rand(1, rows, hc, generator=g),  # post
+        torch.rand(1, rows, hc, hc, generator=g),  # comb
+    )
+
+
+@pytest.mark.parametrize("rows", [513, 1024])
+def test_the_lean_mhc_forms_compute_the_broadcast_forms_values(rows):
+    """fp32 streams: the lean forms equal the broadcast formulas within fp32 rounding of a four-term sum."""
+    from trnrt.models import deepseek_v41 as D
+
+    h, pre, x, post, comb = _mhc_inputs(rows)
+    want_c = torch.sum(pre.unsqueeze(-1) * h, dim=-2)
+    want_e = post.unsqueeze(-1) * x.unsqueeze(-2) + torch.sum(comb.unsqueeze(-1) * h.unsqueeze(-2), dim=-3)
+    torch.testing.assert_close(D.hc_collapse(h, pre), want_c, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(D.hc_expand(x, h, post, comb), want_e, rtol=1e-6, atol=1e-6)
+
+
+def _shapes(fn, *args):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    g = make_fx(fn)(*args)
+    return [tuple(n.meta["val"].shape) for n in g.graph.nodes if n.op == "call_function" and "val" in n.meta]
+
+
+@pytest.mark.parametrize("rows", [512, 1024])
+def test_a_prefill_chunk_has_no_stream_by_stream_temporary(rows):
+    """Traced: above 512 rows no [.., hc, hc, D] temporary in the expand and no [.., hc, D] fp32 product in the
+    collapse (the broadcast forms' spill on the device); at 512 rows and below, the decode steps' broadcast form, as it
+    was."""
+    from trnrt.models import deepseek_v41 as D
+
+    h, pre, x, post, comb = _mhc_inputs(rows, dtype=torch.bfloat16)
+    expand, collapse = _shapes(D.hc_expand, x, h, post, comb), _shapes(D.hc_collapse, h, pre)
+    wide = (1, rows, 4, 4, 64) in expand
+    product = sum(s == (1, rows, 4, 64) for s in collapse) > 0
+    assert (wide, product) == ((False, False) if rows > D.HC_LEAN_ROWS else (True, True)), (expand, collapse)
