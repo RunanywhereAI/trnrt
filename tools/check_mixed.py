@@ -14,6 +14,20 @@ that resume from the prefix cache (state checkpoints). --compare prints, per req
 where they first differ, the share of output tokens that agree position by position, and the decode-parity verdict.
 Every engine argument (trnrt.__main__.add_engine_args) has the served value as its default.
 
+Prompt-logprob scoring (PlainDecoder models; models/plp.py), for decode-vs-prefill self-consistency at long context:
+    python tools/check_mixed.py ... --text-file book.txt --out free.json                 # a free-run greedy decode
+    python tools/check_mixed.py ... --text-file book.txt --score free.json --out scored.json
+    python tools/check_mixed.py --compare-plp free.json scored.json
+--score REF runs no decode: each prompt + REF's output goes through the prefill path once, one request at a time, with
+prompt logprobs from the prompt's end, so every output position gets the prefill's teacher-forced logprob of REF's token
+there, its rank and the top 2 ("plp"; output_ids are the prefill's top-1, so --compare REF SCORED also works).
+--score-prompt 0,3 also scores those requests from prompt position 1 ("prompt_rows": logprob and rank of every prompt
+token). --compare-plp FREE SCORED: over every decoded position (output position >= 1; position 0 is the prefill's on both
+sides), d = |decode logprob - prefill teacher-forced logprob| of the decoded token, and the confident divergences (the
+prefill's top-1 is not the decoded token while both top-1 margins exceed 0.5 nat), pooled and per decode page rung of the
+position (--rungs pages of --page-size tokens); the last line is the statistic's verdict under the registered bars
+(pool mean <= 0.03, p99 <= 0.3, no confident divergence). --text-file: prompts from that file's text instead of LONG_TEXT.
+
 TRNRT_DUMP_STATE=<dir> (report-only, a recurrent-state family): when a request finishes, every rank saves that request's
 state-pool row (each layer's conv window and recurrent state, StatePool.pools) to <dir>/req<i>.rank<r>.pt, and
 <dir>/index.json maps the request's canonical index to its row, so --compare-state pairs two runs by request, not by
@@ -344,12 +358,112 @@ def compare(a_path: str, b_path: str, ulp: float | None = None, out: dict | None
     return 1 if why else 0
 
 
-def prompt_sets(tokenizer, lengths: list[int], n: int) -> list:
-    """n prompts: consecutive windows of LONG_TEXT 997 tokens apart, their lengths cycling through `lengths`."""
-    ids = tokenizer(LONG_TEXT)["input_ids"]
+def prompt_sets(tokenizer, lengths: list[int], n: int, text: str | None = None) -> list:
+    """n prompts: consecutive windows of `text` (LONG_TEXT by default) 997 tokens apart, their lengths cycling through
+    `lengths`; a text shorter than they need is repeated."""
+    ids = tokenizer(text or LONG_TEXT)["input_ids"]
     while len(ids) < max(lengths) + n * 997:
         ids = ids + ids
     return [ids[i * 997 : i * 997 + lengths[i % len(lengths)]] for i in range(n)]
+
+
+def score_requests(eng, prompts: list, ref: list, whole: frozenset = frozenset()) -> list[dict]:
+    """--score: each prompt + its reference output through the prefill path's prompt logprobs from the prompt's end, one
+    request at a time, as request records: output_ids the prefill's top-1 at each output position, "plp" per position
+    [logprob of the reference's token, its rank, top-2 ids, top-2 logprobs]. Requests in `whole` (--score-prompt) are
+    scored from prompt position 1 and add "prompt_rows" (every prompt token's logprob and rank)."""
+    from trnrt.engine.request import SamplingParams
+
+    reqs = []
+    for i, (p, x) in enumerate(zip(prompts, ref, strict=True)):
+        out = [int(t) for t in x["output_ids"]]
+        n = len(out)
+        sp = SamplingParams(
+            max_new_tokens=1,
+            temperature=0.0,
+            ignore_eos=True,
+            prompt_logprobs=2,
+            prompt_logprobs_start=1 if i in whole else len(p),
+        )
+        (r,) = eng.generate([list(p) + out], sp)
+        rows = [r.prompt_logprobs[q] for q in range(len(p), len(p) + n)]  # position q holds output token q - len(p)
+        top = [int(row[2][0]) for row in rows]
+        rec = {
+            "prompt_len": len(p),
+            "output_ids": top,
+            "text": eng.tokenizer.decode(top),
+            "logprobs": [[float(row[3][0]), [int(t) for t in row[2]], [float(v) for v in row[3]]] for row in rows],
+            "plp": [[float(row[0]), int(row[1]), [int(t) for t in row[2]], [float(v) for v in row[3]]] for row in rows],
+            "where": ["prefill score"] * n,
+            "turn": None,
+        }
+        if i in whole:
+            pr = [r.prompt_logprobs[q] for q in range(1, len(p))]
+            rec["prompt_rows"] = {"from": 1, "lp": [float(v[0]) for v in pr], "rank": [int(v[1]) for v in pr]}
+        reqs.append(rec)
+        agree = sum(a == b for a, b in zip(top, out, strict=True))
+        print(
+            f"  scored prompt {len(p)} + {n}: the prefill's top-1 is the reference's token at {agree}/{n}", flush=True
+        )
+    return reqs
+
+
+def compare_plp(free_path: str, scored_path: str, page: int = 256, rungs: tuple = (128, 512, 1024)) -> int:
+    """--compare-plp FREE SCORED (see the module docstring). Exit 0 iff the registered bars hold."""
+    with open(free_path) as f:
+        free = json.load(f)["requests"]
+    with open(scored_path) as f:
+        scored = json.load(f)["requests"]
+    if len(free) != len(scored):
+        print(f"{len(free)} vs {len(scored)} requests: the runs do not pair")
+        return 2
+    by: dict = {}  # rung -> [d values, confident divergences]
+    for k, (a, b) in enumerate(zip(free, scored, strict=True)):
+        if a["prompt_len"] != b["prompt_len"] or "plp" not in b or len(b["plp"]) != len(a["output_ids"]):
+            print(f"request {k}: prompt {a['prompt_len']} vs {b['prompt_len']}, or not scored on this output")
+            return 2
+        for i in range(1, len(a["output_ids"])):
+            tok, (lp, _, lps) = a["output_ids"][i], a["logprobs"][i]
+            slp, _, sids, slps = b["plp"][i]
+            pages = -(-(a["prompt_len"] + i + 1) // page)
+            rung = next((g for g in rungs if pages <= g), f">{rungs[-1]}")
+            e = by.setdefault(rung, [[], []])
+            e[0].append(abs(lp - slp))
+            if sids[0] != tok and lps[0] - lps[1] > 0.5 and slps[0] - slps[1] > 0.5:
+                e[1].append((k, i, tok, sids[0], round(lps[0] - lps[1], 3), round(slps[0] - slps[1], 3)))
+
+    def stats(d):
+        v = sorted(d)
+        return sum(v) / len(v), v[min(len(v) - 1, int(0.99 * len(v)))], v[-1]
+
+    pool, conf = [], []
+    for rung in sorted(by, key=str):
+        d, c = by[rung]
+        pool += d
+        conf += c
+        mean, p99, mx = stats(d)
+        print(
+            f"rung {rung} pages: {len(d)} positions, mean {mean:.4f}, p99 {p99:.4f}, max {mx:.4f}, confident "
+            f"divergences {len(c)}"
+        )
+    for x in conf[:20]:
+        print(
+            f"  divergence: request {x[0]} output {x[1]}: decoded {x[2]}, prefill top-1 {x[3]}, margins decode {x[4]} "
+            f"prefill {x[5]}"
+        )
+    if not pool:
+        print("no decoded position to compare")
+        return 2
+    mean, p99, mx = stats(pool)
+    ok = mean <= 0.03 and p99 <= 0.3 and not conf
+    print(
+        f"pool: {len(pool)} positions, mean {mean:.4f}, p99 {p99:.4f}, max {mx:.4f}, confident divergences {len(conf)}"
+    )
+    print(
+        f"C3L statistic (bars: mean <= 0.03, p99 <= 0.3, no confident divergence; the needle is separate): "
+        f"{'PASS' if ok else 'FAIL'}"
+    )
+    return 0 if ok else 1
 
 
 def run_turns(eng, prompts: list, reqs: list, n_new: int, dump: StateDump | None = None) -> dict:
@@ -385,6 +499,10 @@ def main() -> None:
         sys.exit(compare(sys.argv[2], sys.argv[3], q))
     if len(sys.argv) > 1 and sys.argv[1] == "--compare-state":  # --compare-state DIR_A DIR_B
         sys.exit(compare_state(sys.argv[2], sys.argv[3]))
+    if len(sys.argv) > 1 and sys.argv[1] == "--compare-plp":  # --compare-plp FREE SCORED [--page-size N] [--rungs a,b]
+        ps = int(sys.argv[sys.argv.index("--page-size") + 1]) if "--page-size" in sys.argv else 256
+        rg = sys.argv[sys.argv.index("--rungs") + 1] if "--rungs" in sys.argv else "128,512,1024"
+        sys.exit(compare_plp(sys.argv[2], sys.argv[3], ps, tuple(int(x) for x in rg.split(","))))
     from trnrt import log
     from trnrt.__main__ import add_engine_args, apply_preset_env, engine_config
 
@@ -417,7 +535,19 @@ def main() -> None:
         help="submit the requests in another order: 'reverse', or an int seed; the output keeps the canonical "
         "order, so --compare pairs requests as without it (batch-row permutation moves bits)",
     )
+    ap.add_argument("--text-file", default=None, help="prompts from this file's text instead of LONG_TEXT")
+    ap.add_argument(
+        "--score",
+        default=None,
+        help="a free run's JSON from the same --lengths / --requests / --text-file: instead of decoding, score each "
+        "prompt + that run's output through the prefill path's prompt logprobs (see the module docstring)",
+    )
+    ap.add_argument(
+        "--score-prompt", default="", help="with --score: comma list of request indices also scored from position 1"
+    )
     args = ap.parse_args()
+    if args.score and (args.turns or args.permute):
+        raise SystemExit("--score with --turns or --permute: not built")
     if args.permute and args.turns:
         raise SystemExit("--permute with --turns: not built (the turns key on the submission position)")
     # the build's environment (TRNRT_DMA_HW) before anything imports trnrt.kernels, as `trnrt engine` sets it, so this
@@ -434,11 +564,39 @@ def main() -> None:
     eng = LLMEngine(engine_config(sys.argv[1:], args.core_base))
     if dump is not None and eng.runner.state is None:
         raise SystemExit("TRNRT_DUMP_STATE: this model has no recurrent-state pool")
-    prompts = prompt_sets(eng.tokenizer, [int(x) for x in args.lengths.split(",")], args.requests or conc)
+    text = None
+    if args.text_file:
+        with open(args.text_file) as f:
+            text = f.read()
+    prompts = prompt_sets(eng.tokenizer, [int(x) for x in args.lengths.split(",")], args.requests or conc, text)
     n_req = len(prompts)
     if not args.no_warmup:
         w = eng.warmup()
         print(f"bucket warmup {w['seconds']:.1f}s over {w['graphs']} graphs", flush=True)
+    if args.score:
+        with open(args.score) as f:
+            ref = json.load(f)["requests"][:n_req]
+        if [x["prompt_len"] for x in ref] != [len(p) for p in prompts]:
+            raise SystemExit(f"{args.score}: its prompts are not this run's (--lengths / --requests / --text-file)")
+        t0 = time.perf_counter()
+        try:
+            whole = frozenset(int(i) for i in args.score_prompt.split(",") if i)
+            scored = score_requests(eng, prompts, ref, whole)
+        finally:
+            eng.close()
+        out = {
+            "mixed": False,
+            "wall_s": round(time.perf_counter() - t0, 1),
+            "calls": {},
+            "rows": {},
+            "forced": args.score,
+            "permute": None,
+            "requests": scored,
+        }
+        with open(args.out, "w") as f:
+            json.dump(out, f)
+        print(f"RESULT scored wall_s={out['wall_s']} requests={len(scored)}", flush=True)
+        return
     sp = SamplingParams(max_new_tokens=args.new_tokens, temperature=0.0, ignore_eos=True, logprobs=2)
     order = list(range(n_req))  # submission order; the output stays canonical
     if args.permute == "reverse":
