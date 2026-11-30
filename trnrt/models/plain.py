@@ -34,13 +34,15 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ..engine.sampler import sample
+from ..engine.sampler import NUM_TOP_LOGPROBS, logsumexp_large, sample, sample_candidates, topk_large
 from .config import LinearSpec, ModelConfig
 from .quant import dequant
 
 NEG_INF = -1e30
 # read once: the fp32-output vocabulary head on the device (kernels/head_fp32.py), the experimental families' opt-in
 FP32_HEAD = os.environ.get("TRNRT_FP32_HEAD") == "1"
+# read once: sampling on each rank's vocabulary shard (_sample_vp, DecoderForCausalLM._sample_vp's form), the opt-in
+VP_SAMPLER = os.environ.get("TRNRT_VP_SAMPLER") == "1"
 # KV gather granularity: below this many tokens a cache is gathered by token slots, from it on by whole pages, as
 # DecoderForCausalLM._gather does.
 PAGE_GATHER_MIN_TOKENS = 2048
@@ -281,7 +283,43 @@ class PlainDecoder(nn.Module):
         return self._all_reduce(full)[:, : self.cfg.vocab_size]
 
     def _sample(self, hn, temperature, top_p, top_k, min_p, noise, bitmask, penalties) -> torch.Tensor:
+        if VP_SAMPLER and self.vocab_parallel and self.tp_size > 1 and bitmask is None and penalties is None:
+            return self._sample_vp(hn, temperature, top_p, top_k, min_p, noise)
         return sample(self._head(hn), temperature, top_p, top_k, min_p, noise, bitmask, penalties)
+
+    def _sample_vp(self, hn: torch.Tensor, temperature, top_p, top_k, min_p, noise) -> torch.Tensor:
+        """sampler.sample(self._head(hn), ...) from each rank's shard of the logits (TRNRT_VP_SAMPLER, models/decoder.py's
+        DecoderForCausalLM._sample_vp, its arithmetic): every rank's top max(K, N) values and ids and its shard's
+        log-sum-exp, gathered with one all-reduce of zero-padded rows [B, tp (1 + 2 M)] in place of the whole
+        vocabulary's logits, then sampler.sample_candidates on their union. The same token and top N as sample(); a
+        logprob may differ in its last fp32 bits (the shards' log-sum-exps are combined). The shard's logits are the fp32
+        head's (kernels/head_fp32.py) when load() laid out head_t, else _head's bf16 matmul widened to fp32. Ids are
+        fp32 (exact below 2^24), as in decoder.py."""
+        h = hn
+        B, Vr, tp = h.shape[0], self.vocab_rows, self.tp_size
+        M = max(noise.shape[1], NUM_TOP_LOGPROBS)
+        w_t = getattr(self, "head_t", None)
+        local = None
+        if w_t is not None:
+            from ..kernels import head_fp32
+
+            if head_fp32.takes(h.device, B, h.shape[1]):
+                local = head_fp32.logits(h, w_t)  # [B, Vr] fp32
+        if local is None:
+            w = self.embed if self.lm_head is None else self.lm_head
+            local = F.linear(h, w).float()
+        mine = (torch.arange(tp, device=h.device) * Vr == self.vocab_start_t).to(torch.float32)  # [tp] one-hot
+        start = (mine * torch.arange(tp, device=h.device, dtype=torch.float32)).sum() * float(Vr)
+        col = torch.arange(Vr, device=h.device, dtype=torch.float32).view(1, Vr) + start
+        real = col < torch.full_like(col, float(self.cfg.vocab_size))  # the last shard's padding columns are not ids
+        local = torch.where(real, local, torch.full_like(local, -1e30))
+        vals, idx = topk_large(local, M)
+        part = torch.cat([logsumexp_large(local), vals, idx.float() + start], dim=1)  # [B, 1 + 2M]
+        both = self._all_reduce((part.unsqueeze(1) * mine.view(1, tp, 1)).reshape(B, tp * (1 + 2 * M)))
+        both = both.view(B, tp, 1 + 2 * M)
+        lse = torch.logsumexp(both[:, :, 0], dim=-1, keepdim=True)
+        return sample_candidates(both[:, :, 1 : 1 + M].reshape(B, tp * M), both[:, :, 1 + M :].reshape(B, tp * M),
+                                 lse, temperature, top_p, top_k, min_p, noise)
 
     @staticmethod
     def _bias(visible: torch.Tensor) -> torch.Tensor:
