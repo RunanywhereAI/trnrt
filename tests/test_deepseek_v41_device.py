@@ -7,12 +7,17 @@ the CPU arithmetic are what that measurement assumed).
 - Engram's n-gram ids are hashed on the host (the model's host_ids) and reach the graphs as ngram_ids; the engine steps
   the model without overlap, so every input token is on the host when its ids are hashed.
 - Engram's key and value are two products with weights transposed at load, never a split of one product.
+- every graph compiles with -O1 after the platform's arguments, and a prefill graph with the 30M instruction limit too
+  (the model's extra_compiler_args, applied by the runner per graph kind and rows); a model without the hook, or whose
+  hook returns nothing, compiles every graph with the arguments it had.
 
 The checkpoint is tests/dsv41_engine_util.py's tiny released-format model with Engram (6 layers, window 16), in full
 precision (TRNRT_DSV41_QUANTIZE=0, the dsv41 build's).
 """
 
 from __future__ import annotations
+
+import types
 
 import numpy as np
 import pytest
@@ -21,6 +26,7 @@ import torch
 from tests import dsv41_engine_util as U
 from tests.test_deepseek_v41_engine import engine, prompts
 from trnrt.engine.request import SamplingParams
+from trnrt.models.plain import PlainDecoder
 
 
 @pytest.fixture(autouse=True)
@@ -93,7 +99,6 @@ def test_only_deepseek_asks_for_it():
     before."""
     from trnrt.models.decoder import DecoderForCausalLM
     from trnrt.models.dsv41_engine import DeepseekV41ForCausalLM
-    from trnrt.models.plain import PlainDecoder
 
     assert not hasattr(DecoderForCausalLM, "PAD_AT_CHUNK_START") and not hasattr(PlainDecoder, "PAD_AT_CHUNK_START")
     assert DeepseekV41ForCausalLM.PAD_AT_CHUNK_START is True
@@ -177,3 +182,135 @@ def test_engrams_key_and_value_are_two_products_of_weights_transposed_at_load(ti
     ops = [str(n.target) for n in g.graph.nodes if n.op == "call_function"]
     assert not [o for o in ops if "split" in o or o.startswith(("aten.t.", "aten.transpose", "aten.permute"))], ops
     assert sum(o.startswith(("aten.mm", "aten.matmul", "aten.bmm")) for o in ops) == 2, ops
+
+
+# ------------------------------------------------------------------------------------------ compiler arguments
+class _Layer:
+    moe = False
+
+
+class _StubModel:
+    """What ModelRunner.__init__ and _piecewise ask of a model, every graph a trivial function; `hook` is its
+    extra_compiler_args (None: no such method, GLM-5.3-Flash's case)."""
+
+    window = None
+    tp_rank = 0
+    prefill_sp = False
+
+    def __init__(self, hook):
+        self.layers = [_Layer(), _Layer()]
+        if hook is not None:
+            self.extra_compiler_args = hook
+
+    def parameters(self):
+        return iter(())
+
+    def kv_shapes(self):
+        return [((1, 4), (1, 4))]
+
+    def bind_kv_cache(self, *a, **k):
+        pass
+
+    def token_state_shapes(self):
+        return [{}]
+
+    def aux_kv_shapes(self):
+        return []
+
+    def bind_aux_kv(self, caches):
+        pass
+
+    def state_layers(self):
+        return []
+
+    def layer_kind(self, i):
+        return ("stub", i)
+
+    def layer_tensors(self, i):
+        return ()
+
+    def group_fn(self, idxs):
+        def run(h, *a, state_slot=None, mixed=None):
+            return h + 1
+
+        return run
+
+    def prep_prefill(self, input_ids, positions, block_table, swa_table=None, swa_first=None, ngram_ids=None):
+        return input_ids.float().unsqueeze(-1), {None: (torch.zeros(1), block_table)}
+
+    def post_prefill(self, h, *a):
+        return h[:1]
+
+    forward_prefill = PlainDecoder.forward_prefill  # its signature: the runner binds a prefill call's arguments by it
+
+    def forward_decode(self, input_ids, *a, **k):
+        return input_ids.float()
+
+
+def compiled_args(monkeypatch, hook):
+    """{graph: neuronx-cc arguments} of a runner built on the meta device (a capture's path) for a stub model with
+    `hook`, after one decode call of 2 rows and one prefill call of 8; torch.compile is a recorder."""
+    from trnrt.config import EngineConfig
+    from trnrt.engine import model_runner as mr
+
+    seen = []
+
+    def fake_compile(f, **kw):
+        name = getattr(f, "__name__", "?")
+        seen.append((name, list(kw["options"]["compiler_args"])))
+        return f
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setattr(mr, "neuronx_cc_args", lambda kv_dtype, fp8_weights=False: ["--platform", "--model-type=t"])
+    ecfg = EngineConfig(model_path="m", page_size=4, max_num_seqs=2, max_model_len=64, max_prefill_tokens=8)
+    runner = mr.ModelRunner(_StubModel(hook), types.SimpleNamespace(), ecfg, 8, torch.device("meta"))
+    runner._decode(torch.zeros(2, dtype=torch.long))
+    z = torch.zeros(8, dtype=torch.long)
+    runner._prefill(z, z, torch.zeros(2, dtype=torch.long), z, torch.zeros(1, dtype=torch.long), *[None] * 7)
+    return seen
+
+
+def test_the_runner_compiles_deepseeks_graphs_with_its_arguments(monkeypatch):
+    """The decode graph with -O1 after the platform's and the model type's arguments; the prefill call's prep, layer
+    runs and post with -O1 and the instruction limit; each graph compiled once."""
+    from trnrt.models.dsv41_engine import PREFILL_INSTRUCTION_LIMIT, DeepseekV41ForCausalLM
+
+    seen = compiled_args(monkeypatch, lambda kind, rows: DeepseekV41ForCausalLM.extra_compiler_args(None, kind, rows))
+    base = ["--platform", "--model-type=t"]
+    assert ("forward_decode", [*base, "-O1"]) in seen
+    pre = [a for n, a in seen if n != "forward_decode"]  # the prep, 2 layer runs and the post
+    assert len(pre) == 4 and all(a == [*base, "-O1", PREFILL_INSTRUCTION_LIMIT] for a in pre), seen
+
+
+@pytest.mark.parametrize("hook", ["none", "empty"])
+def test_a_model_without_extra_arguments_compiles_every_graph_as_before(monkeypatch, hook):
+    """GLM-5.3-Flash's decoder has no hook, and the other families' base class returns nothing: every graph takes the
+    platform's and the model type's arguments only, so no compile key moves."""
+    from trnrt.models.decoder import DecoderForCausalLM
+
+    assert not hasattr(DecoderForCausalLM, "extra_compiler_args")
+    assert PlainDecoder.extra_compiler_args(None, "prefill", 1024) == ()
+    seen = compiled_args(monkeypatch, None if hook == "none" else (lambda kind, rows: ()))
+    assert len(seen) == 5 and all(a == ["--platform", "--model-type=t"] for _, a in seen), seen
+
+
+def test_the_hook_sees_the_graph_kind_and_its_rows_and_compiles_once_per_argument_set():
+    """model_compile: kind from kind_of, rows from the call (decode B, verify B x Q, prefill C), one compile per distinct
+    argument tuple, the compiled function reused after."""
+    from trnrt.engine.model_runner import graph_rows, model_compile
+
+    asked, made = [], []
+
+    def hook(kind, rows):
+        asked.append((kind, rows))
+        return ("-O1",) if rows >= 2 else ()
+
+    def compile_with(f, extra):
+        made.append(extra)
+        return f
+
+    fn = model_compile(hook, compile_with, lambda f: "decode")(lambda x: x + 1)
+    for b in (1, 2, 4, 2, 1):
+        fn(torch.zeros(b))
+    assert asked == [("decode", b) for b in (1, 2, 4, 2, 1)] and made == [[], ["-O1"]]
+    assert graph_rows("verify", (torch.zeros(4, 3),)) == 12 and graph_rows("prefill", (torch.zeros(1024, 8),)) == 1024

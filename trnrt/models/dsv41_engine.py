@@ -85,6 +85,10 @@ from .dsv41_engram import compressed_token_map
 from .dsv41_model import Block, source_maps, tp_moe_layout, vocab_logits
 from .plain import PlainDecoder
 
+# neuronx-cc refuses a graph past 5M instructions; the prefill graphs lift that (extra_compiler_args)
+PREFILL_INSTRUCTION_LIMIT = "--internal-max-instruction-limit=30000000"
+
+
 def _imod(x: torch.Tensor, d: int) -> torch.Tensor:
     return torch.fmod(x, d)
 
@@ -525,6 +529,13 @@ class DeepseekV41ForCausalLM(PlainDecoder):
 
     def forward_mixed(self, *a, **k):
         raise NotImplementedError("mixed batches for DeepSeek-V4.1")
+
+    def extra_compiler_args(self, kind: str, rows: int) -> tuple[str, ...]:
+        """-O1 on every graph, after the platform's -O2 (the order the device form was compiled in): at -O2 the bisection
+        selection's graph miscompiled on trn2, and a decode graph of 8 rows failed to compile (NCC_IBCG901). A prefill
+        graph also lifts the instruction limit: a 6-layer prefill graph passed neuronx-cc's 5M (NCC_ELUR015 at
+        5.39M)."""
+        return ("-O1", PREFILL_INSTRUCTION_LIMIT) if kind == "prefill" else ("-O1",)
 
     def reset_buffers(self, device=None) -> None:
         """Every non-persistent buffer rebuilt on the CPU and moved to `device`, after a meta-device build."""
