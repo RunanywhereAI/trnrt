@@ -28,6 +28,8 @@ and mixed batches are not served by these families yet: the methods the runner c
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -37,6 +39,8 @@ from .config import LinearSpec, ModelConfig
 from .quant import dequant
 
 NEG_INF = -1e30
+# read once: the fp32-output vocabulary head on the device (kernels/head_fp32.py), the experimental families' opt-in
+FP32_HEAD = os.environ.get("TRNRT_FP32_HEAD") == "1"
 # KV gather granularity: below this many tokens a cache is gathered by token slots, from it on by whole pages, as
 # DecoderForCausalLM._gather does.
 PAGE_GATHER_MIN_TOKENS = 2048
@@ -245,7 +249,14 @@ class PlainDecoder(nn.Module):
 
     def _head(self, h: torch.Tensor) -> torch.Tensor:
         """fp32 logits [T, V] of normalised hidden states. Vocab-parallel: each rank's shard placed by a one-hot multiply
-        and summed over the ranks (DecoderForCausalLM._head's form)."""
+        and summed over the ranks (DecoderForCausalLM._head's form). With the fp32 head (TRNRT_FP32_HEAD, load() then
+        holds the head weight transposed as head_t), _head_fp32."""
+        w_t = getattr(self, "head_t", None)
+        if w_t is not None:
+            from ..kernels import head_fp32
+
+            if head_fp32.takes(h.device, h.shape[0], h.shape[1]):
+                return self._head_fp32(h, w_t)
         w = self.embed if self.lm_head is None else self.lm_head
         if not self.vocab_parallel:
             return F.linear(h, w).float()
@@ -254,6 +265,20 @@ class PlainDecoder(nn.Module):
         mine = (torch.arange(self.tp_size, device=h.device) * Vr == self.vocab_start_t).to(local.dtype)
         full = (local.unsqueeze(1) * mine.view(1, -1, 1)).reshape(T, self.tp_size * Vr)
         return self._all_reduce(full)[:, : self.cfg.vocab_size].float()
+
+    def _head_fp32(self, h: torch.Tensor, w_t: torch.Tensor) -> torch.Tensor:
+        """_head's logits from kernels/head_fp32.py: this rank's shard [T, Vr] in fp32 straight from the tensor engine's
+        accumulator (F.linear on bf16 returns bf16: near the top a logit's bf16 step is 0.125, and candidates within it
+        tie), placed and summed over the ranks in fp32."""
+        from ..kernels import head_fp32
+
+        local = head_fp32.logits(h, w_t)
+        if not self.vocab_parallel:
+            return local
+        T, Vr = h.shape[0], self.vocab_rows
+        mine = (torch.arange(self.tp_size, device=h.device) * Vr == self.vocab_start_t).to(local.dtype)
+        full = (local.unsqueeze(1) * mine.view(1, -1, 1)).reshape(T, self.tp_size * Vr)
+        return self._all_reduce(full)[:, : self.cfg.vocab_size]
 
     def _sample(self, hn, temperature, top_p, top_k, min_p, noise, bitmask, penalties) -> torch.Tensor:
         return sample(self._head(hn), temperature, top_p, top_k, min_p, noise, bitmask, penalties)
@@ -428,6 +453,15 @@ there, after its parameters are materialised (a layer built on the meta device h
             raise KeyError("checkpoint has untied embeddings but no lm_head.weight")
         put_vocab(model.lm_head, "lm_head.weight")
     done()
+    if FP32_HEAD and device.type != "cpu":
+        # kernels/head_fp32.py reads the head weight transposed [H, Vr] (H on the tensor engine's partitions): laid out
+        # once here, on the host from the checkpoint rows, not in a graph at every call.
+        name = prefix + "embed_tokens.weight" if model.lm_head is None else "lm_head.weight"
+        start, rows, V = model.vocab_start, model.vocab_rows, cfg.vocab_size
+        stop = min(start + rows, V)
+        w_t = torch.zeros(cfg.hidden_size, rows, dtype=dtype)
+        w_t[:, : stop - start] = ck.get(name, slice(start, stop)).to(dtype).t()
+        model.register_buffer("head_t", w_t.contiguous().to(device), persistent=False)
     for i, layer in enumerate(model.layers):
         layer_done = _loader._materialize(layer, device)
         try:
