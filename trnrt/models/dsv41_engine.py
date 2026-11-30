@@ -308,6 +308,10 @@ class DeepseekV41ForCausalLM(PlainDecoder):
     full-precision form instead, and the class attribute, when set to True or False, overrides the variable."""
 
     quantize: bool | None = None
+    # The runner puts a prefill chunk's padding rows at the chunk's first position, not 0 (engine/model_runner.py): a
+    # layer reads only the window behind a query and the compressed entries up to it, so at position 0 a padding row of
+    # a later chunk sees no key at all, and the device's answer for such a row (NaN on trn2) reached the live rows.
+    PAD_AT_CHUNK_START = True
 
     def __init__(
         self,

@@ -493,6 +493,13 @@ class ModelRunner:
         self.spec_page_set = self.spec_page_buckets != tuple(sorted(self.page_buckets))
         self.prefill_page_buckets = ecfg.resolved_prefill_page_buckets()
         self.prefill_page_min_rows = ecfg.prefill_page_min_rows
+        # A prefill chunk's padding rows sit at position 0, unless the model asks for its chunk's first position
+        # (PAD_AT_CHUNK_START, a class attribute; GLM-5.3-Flash and the other families have none, so their host inputs
+        # are as before). At position 0, a padding row of a chunk that starts later can see no key in a model whose
+        # attention reads only a window behind the query (DeepSeek-V4.1-Flash): a fully masked row, which the device
+        # answered with NaN that reached the chunk's live rows: on trn2 every continued chunk with padding rows came back
+        # NaN. At the chunk's first position it sees what the chunk's first live row sees. Host only: no graph changes.
+        self.pad_at_chunk_start = bool(getattr(model, "PAD_AT_CHUNK_START", False))
         self.rc = rowclass_init(self, ecfg)  # the DSA selection's static row classes: the runner's side (file end)
         # A prefill chunk's MTP pass fills the draft layer's KV over the chunk: in one call of the chunk's bucket, or, with
         # mtp_fill_rows, in calls of at most that many rows over the same hidden states (spec_after_prefill). The pass's
@@ -1083,6 +1090,8 @@ class ModelRunner:
         write = np.full(1, self.scratch_slot, np.int64)
         ids[:n] = r.token_ids[s.start : s.end]
         pos[:n] = np.arange(s.start, s.end)
+        if self.pad_at_chunk_start:
+            pos[n:] = s.start  # see __init__: the padding rows see the keys the chunk's first row sees
         np_pages = min(len(r.pages), P)
         table[:np_pages] = r.pages[:np_pages]
         pages = np.asarray(r.pages, np.int64)

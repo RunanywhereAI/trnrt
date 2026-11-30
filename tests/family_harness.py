@@ -66,7 +66,8 @@ class Harness:
         C = bucket or n
         ids_t = torch.zeros(C, dtype=torch.int64)
         ids_t[:n] = torch.tensor(ids)
-        pos = torch.zeros(C, dtype=torch.int64)
+        # padding rows at position 0, or at the chunk's first one for a model that asks for it (ModelRunner.prefill)
+        pos = torch.full((C,), start if getattr(self.model, "PAD_AT_CHUNK_START", False) else 0, dtype=torch.int64)
         pos[:n] = torch.arange(start, start + n)
         P = -(-(start + n) // self.ps)
         table = torch.tensor(self.pages(seq)[:P])
