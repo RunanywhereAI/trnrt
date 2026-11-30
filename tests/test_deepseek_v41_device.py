@@ -4,6 +4,8 @@ the CPU arithmetic are what that measurement assumed).
 
 - a prefill chunk's padding rows sit at the chunk's first position (ModelRunner.prefill, the model's PAD_AT_CHUNK_START),
   where they see a key; at position 0 a padding row of a chunk past the window sees none.
+- Engram's n-gram ids are hashed on the host (the model's host_ids) and reach the graphs as ngram_ids; the engine steps
+  the model without overlap, so every input token is on the host when its ids are hashed.
 
 The checkpoint is tests/dsv41_engine_util.py's tiny released-format model with Engram (6 layers, window 16), in full
 precision (TRNRT_DSV41_QUANTIZE=0, the dsv41 build's).
@@ -122,3 +124,32 @@ def test_every_prefill_row_sees_a_key_only_with_padding_at_the_chunks_start(tiny
     )
     assert r.output_ids == U.greedy(U.reference(state), p, 3)
     assert (sum(blind) == 0) == pad_at_start, blind
+
+
+# --------------------------------------------------------------------------------------- Engram host ids
+def test_the_engine_steps_a_model_with_host_ids_without_overlap(tiny):
+    """Every step is read back before the next is scheduled (no step in flight after step()), so a decode row's input
+    token is known on the host: with overlap the newest token is still on the device, and the host hash refuses it.
+    Greedy tokens of two requests decoding together equal the reference's."""
+    path, state, _ = tiny
+    eng = engine(path)
+    assert eng.runner.host_ids is not None
+    ps = prompts((9, 14), 3)
+    reqs = [eng.add_request(p, SamplingParams(temperature=0.0, max_new_tokens=6, ignore_eos=True)) for p in ps]
+    while eng.has_work():
+        eng.step()
+        assert eng._inflight is None
+    for p, r in zip(ps, reqs, strict=True):
+        assert r.output_ids == U.greedy(U.reference(state), p, 6)
+
+
+def test_a_call_without_the_host_ids_is_refused(tiny):
+    """The Engram layers' rows come only from the host's ids: a call without them is refused, never run without their
+    contribution."""
+    from tests.test_deepseek_v41_engine import load
+
+    path, _, _ = tiny
+    model = load(path)
+    with pytest.raises(ValueError, match="need ngram_ids"):
+        model.prep_prefill(torch.tensor([3, 4]), torch.tensor([0, 1]), torch.tensor([1]))
+    assert not hasattr(model, "_engram_ids") and len(model.state_layers()) == 1  # no in-graph hash, no history row
