@@ -54,6 +54,9 @@ The Responses API's and the Messages API's requests (/v1/responses, /v1/messages
 its instructions or system part leads it as its system messages, so they are routed by session and prefix the same way
 (_conversation). /v1/messages/count_tokens, like /tokenize, goes to any live worker and touches no routing state.
 
+Once its polls see a worker in the benchmark mode (synthetic acceptance, serve/benchmark_mode.py), the router warns, adds
+a `benchmark_mode` block to /health and the x-trnrt-synthetic-acceptance header to every response.
+
 The router's own endpoints:
 - GET /health: 200 {"status": "ok"} while every worker is up; 200 {"status": "degraded"} while some are (requests and
   sessions go to the live ones, so a load balancer in front keeps sending); 503 {"status": "down"} once none is. Each
@@ -103,6 +106,7 @@ from fastapi.responses import (
 )
 
 from .. import log
+from . import benchmark_mode
 from .dashboard import PAGE as DASHBOARD_PAGE
 
 logger = log.get("router")
@@ -274,6 +278,8 @@ class Router:
         self.kv_used: list[float | None] = [None] * len(
             workers
         )  # KV pages in use / total, from the worker's /v1/stats; None unknown
+        # Each worker's benchmark-mode acceptance length (serve/benchmark_mode.py) from its /v1/stats; None: real acceptance
+        self.synth_al: list[float | None] = [None] * len(workers)
         # The prefix trees are matched and inserted in worker threads (pick_off_loop): the threading lock guards the
         # trees, the asyncio lock orders the requests from match to insert.
         self._trees_lock = threading.Lock()
@@ -491,6 +497,20 @@ class Router:
         n = sum(self.up)
         return "ok" if n == len(self.workers) else "degraded" if n else "down"
 
+    def benchmark_lengths(self) -> list[float]:
+        """The distinct synthetic acceptance lengths the workers reported (serve/benchmark_mode.py); [] if none."""
+        return sorted({x for x in self.synth_al if x is not None})
+
+    def note_stats(self, w: int, stats: dict) -> None:
+        """A worker's /v1/stats: its KV in use, and whether it runs the benchmark mode (warned once per change)."""
+        self.kv_used[w] = _kv_used(stats)
+        spec = (stats.get("gauges") or {}).get("spec") or {}
+        al = spec.get("synth_al")
+        al = float(al) if isinstance(al, (int, float)) else None
+        if al is not None and self.synth_al[w] != al:
+            logger.warning("trnrt.router: worker %s: %s", self.workers[w], benchmark_mode.banner(al))
+        self.synth_al[w] = al
+
     def health(self) -> dict:
         return {
             "workers": self.workers,
@@ -697,7 +717,10 @@ def build_router_app(router: Router, poll_s: float = 2.0, health_timeout_s: floa
                 if router.up[i]:
                     try:
                         s = await client.get(u + "/v1/stats", timeout=health_timeout_s)
-                        router.kv_used[i] = _kv_used(s.json()) if s.status_code == 200 else None
+                        if s.status_code == 200:
+                            router.note_stats(i, s.json())
+                        else:
+                            router.kv_used[i] = None
                     except (httpx.HTTPError, ValueError):
                         router.kv_used[i] = None
             router.prune()
@@ -714,14 +737,22 @@ def build_router_app(router: Router, poll_s: float = 2.0, health_timeout_s: floa
 
     app = FastAPI(title="TrnRT router", lifespan=lifespan)
 
+    def _benchmark_header() -> str | None:
+        lengths = router.benchmark_lengths()
+        return benchmark_mode.header_value(lengths) if lengths else None
+
+    # Every response says so once a worker reported the benchmark mode (serve/benchmark_mode.py; from the first poll)
+    app.add_middleware(benchmark_mode.HeaderMiddleware, value=_benchmark_header)
+
     @app.get("/health")
     async def health():
         """200 while any worker is up ("ok" or "degraded"), 503 once none is (module docstring)."""
         status = router.status()
         down = [u for u, ok in zip(router.workers, router.up) if not ok]
-        return JSONResponse(
-            {"status": status, "down": down, **router.health()}, status_code=503 if status == "down" else 200
-        )
+        body = {"status": status, "down": down, **router.health()}
+        if router.benchmark_lengths():
+            body["benchmark_mode"] = benchmark_mode.health_block(router.benchmark_lengths())
+        return JSONResponse(body, status_code=503 if status == "down" else 200)
 
     async def first_live(path: str) -> JSONResponse:
         """What every worker answers the same (one model): the first live one that answers, least loaded first. A
@@ -807,7 +838,9 @@ def build_router_app(router: Router, poll_s: float = 2.0, health_timeout_s: floa
         "degraded" when some did, 503 "down" when none did. Each body names the engines that did not ("down"). An
         engine answers 503 when no step of its ended within HEALTH_GENERATE_TIMEOUT_S, which a long prefill can do to
         an engine still serving: that 503 counts toward down_after, as a stalled /health does, and does not move the
-        sessions pinned there at once. A failed engine's /health answers 503 too, which the poll takes as down."""
+        sessions pinned there at once. A failed engine's /health answers 503 too, which the poll takes as down. An
+        engine whose full queue refused the probe while its steps went on answers 200 busy: it counts as one that
+        generated, and "busy" names it."""
         from .native import HEALTH_GENERATE_TIMEOUT_S
 
         rs = await each("GET", "/health_generate", HEALTH_GENERATE_TIMEOUT_S + 10, hard_503=False)
@@ -817,7 +850,12 @@ def build_router_app(router: Router, poll_s: float = 2.0, health_timeout_s: floa
                 router.note_ok(w)
         status = "ok" if all(ok) else "degraded" if any(ok) else "down"
         down = [u for u, good in zip(router.workers, ok) if not good]
-        return JSONResponse({"status": status, "down": down}, status_code=503 if status == "down" else 200)
+        busy = [
+            u for u, r in zip(router.workers, rs) if isinstance(got := json_of(r), dict) and got.get("busy") is True
+        ]
+        return JSONResponse(
+            {"status": status, "down": down, "busy": busy}, status_code=503 if status == "down" else 200
+        )
 
     @app.post("/abort_request")
     async def abort_request(http: Request):
@@ -838,14 +876,22 @@ def build_router_app(router: Router, poll_s: float = 2.0, health_timeout_s: floa
         flushed, else 400 naming the engines that did not and why. A flushed engine's prefix tree here is cleared:
         the tree stands for what its cache holds. An engine that has not answered `timeout` + health_timeout_s seconds
         after it was asked is one that did not flush ("no answer"): an engine answers once it flushed or its timeout
-        passed, so only one that is stuck takes longer."""
+        passed, so only one that is stuck takes longer. A client that goes away first closes the requests to the
+        engines, which withdraws a flush still waiting there; an engine may have flushed by then, and its answer is
+        dropped, so every engine's prefix tree here is cleared."""
         query = http.url.query
         try:
             wait = float(http.query_params.get("timeout", "0"))
         except ValueError:
             wait = 0.0  # each engine answers a malformed timeout with 400 at once
         wait = wait if math.isfinite(wait) and wait >= 0 else 0.0
-        rs = await each(http.method, "/flush_cache" + (f"?{query}" if query else ""), wait + health_timeout_s)
+        rs = await _unless_disconnected(
+            http, each(http.method, "/flush_cache" + (f"?{query}" if query else ""), wait + health_timeout_s)
+        )
+        if rs is None:  # which engines flushed is unknown: a tree kept for one that did would route to an empty cache
+            for w in range(len(router.workers)):
+                router.clear_tree(w)
+            return Response(status_code=499)  # nobody reads it
         failed = []
         for w, r in enumerate(rs):
             if r is not None and r.status_code == 200:

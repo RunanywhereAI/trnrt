@@ -662,9 +662,17 @@ def add_host_sampling_args(ap: argparse.ArgumentParser) -> None:
 
 
 def _env_synth_al() -> float | None:
-    """TRNRT_SPEC_SYNTH_AL: the benchmark mode's mean acceptance length, when --spec-synth-al is not given."""
+    """TRNRT_SPEC_SYNTH_AL: the benchmark mode's mean acceptance length, when --spec-synth-al is not given. ValueError
+    for a value that is not a number."""
     v = os.environ.get("TRNRT_SPEC_SYNTH_AL")
-    return float(v) if v else None
+    if not v:
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        raise ValueError(
+            f"TRNRT_SPEC_SYNTH_AL={v!r}: want the benchmark mode's mean acceptance length, a number"
+        ) from None
 
 
 def parse_engine_args(argv: list[str]) -> argparse.Namespace:
@@ -866,6 +874,15 @@ def cmd_engine(argv: list[str]) -> int:
     return 0
 
 
+# How long `serve` waits for its engines to exit after their SIGTERM before it kills them. An engine's own close takes
+# up to its step thread's stop (serve/api.py LOOP_STOP_WAIT_S, 120 s), then the bounded tensor-parallel stop
+# (engine/engine.py TP_STOP_WAIT_S, 120 s), then its workers' exit (WORKER_EXIT_WAIT_S, 30 s) and their terminate and
+# kill (WORKER_STOP_WAIT_S, 10 s each), each one deadline for all the workers (engine._stop_workers): killed before that
+# ends, its workers were never stopped and held their NeuronCores (they now die with it, tp._dies_with_rank0, but
+# without the stop's log of the ranks that never answered). The engines stop at once, so one deadline covers them all.
+ENGINE_STOP_S = 300.0
+
+
 def _dies_with_parent() -> None:
     """In a child before exec: SIGTERM when the parent exits (Linux PR_SET_PDEATHSIG), so an engine holding its
     NeuronCores never outlives the server that started it."""
@@ -960,9 +977,16 @@ def cmd_serve(argv: list[str]) -> int:
     add_compile_arg(ap)
     a = ap.parse_args(argv)
     try:
+        synth_al = a.spec_synth_al if a.spec_synth_al is not None else _env_synth_al()
         scheduling(argv)  # refused here, before any engine starts, rather than by every engine
     except ValueError as e:
         ap.error(str(e))
+    # The benchmark mode says so before the engines start and again when the router serves (serve/benchmark_mode.py),
+    # once the arguments are accepted: a refused start announces nothing
+    if synth_al is not None:
+        from .serve.benchmark_mode import banner
+
+        print(banner(synth_al), flush=True)
     # The engines start one at a time, each healthy (its weights loaded, every graph warmed) before the next starts. The
     # host-wide start lock stays on too (engine/start_lock.py: each graph's first call holds it): two engines whose
     # ranks load collective graphs at the same moment collide in the runtime's collectives bootstrap.
@@ -1004,14 +1028,17 @@ def cmd_serve(argv: list[str]) -> int:
 
         from .serve.router import Router, build_router_app
 
+        if synth_al is not None:
+            print(banner(synth_al), flush=True)
         uvicorn.run(build_router_app(Router(urls)), host=a.host, port=a.port, timeout_keep_alive=a.timeout_keep_alive)
     finally:
         for p in procs:
             if p.poll() is None:
                 p.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + ENGINE_STOP_S
         for p in procs:
             try:
-                p.wait(120)  # an engine's close stops its 31 workers
+                p.wait(max(0.0, deadline - time.monotonic()))  # an engine's close stops its 31 workers
             except subprocess.TimeoutExpired:
                 p.kill()
     return 0

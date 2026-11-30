@@ -7,6 +7,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ### Added
 
+- `benchmarks/`: the recipe behind each published trn2 point, one row per point with the build that serves it and the
+  date of its published run. It includes a script to compile each build and one to serve a point on one engine of 8
+  chips. It also has the AgentX client and scorer (InferenceX's definitions, at SemiAnalysis's rate and at AWS's
+  Capacity Block price), the 8K/1K fixed-length client and scorer (InferenceX's fixed_seq recipe), and GSM8K by
+  InferenceX's own eval plus a needle check. Before a run, the clients check that the server is one engine of the
+  point's build in the point's acceptance mode. The compile, serve and client scripts have a `--dry-run`.
+- The benchmark mode (`--spec-synth-al`) announces itself. `trnrt serve` and the engines warn in their output and logs,
+  and `GET /health` carries a `benchmark_mode` block (the engine's from its start, a failed engine's 503 included; the
+  router's once its polls have seen an engine in the mode). Every response of the engine (a 500 from an unhandled
+  exception excepted), and of the router once it has seen the mode, carries the header `x-trnrt-synthetic-acceptance`. The accuracy tools read every engine's mode from
+  `/v1/stats` and refuse a server with any engine in it.
 - Three experimental model families: Qwen3.8-27B (`Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM`), GLM-5.3
   (`GlmMoeDsaForCausalLM`) and DeepSeek-V4.1-Flash (`DeepseekV41ForCausalLM`). Each matches an upstream reference on
   CPU on reduced random configurations (transformers 5.17.0 for the first two; for the third, DeepSeek's released
@@ -28,6 +39,68 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
   layout (whole experts per rank, `trnrt/kernels/moe_ep.py`) with `tools/check_moe_ep.py` to check its kernel on a
   NeuronCore ([docs/CONFIGURATION.md](docs/CONFIGURATION.md#environment-variables)).
 
+### Changed
+
+- The comparison with H100 and H200 ([docs/RESULTS.md](docs/RESULTS.md#against-h100-and-h200-inferencex-agentx-and-8k1k),
+  the README and its charts) is now a run of this repository: 25 Nov 2026, with `benchmarks/`, the image from
+  `docker/Dockerfile` and a compile cache built from source, each row naming the build that measured it. 0.2.0 published
+  numbers from internal builds and said this release's builds were graph-equivalent to them. That held at 16-32 users,
+  but the 1-8 and 12 user points and the 8K/1K recipe had run other builds. 12 users is no longer shown, as it was not
+  measured on this repository. AgentX against H200 moves to 1.63-1.89× at 1-8 users (was 1.61-1.75×) and 1.09× at 16
+  (was 1.07×); 8K/1K with MTP off moves to 0.52-1.00× at 1-64 users (was 0.56-0.76× at 1-32).
+
+### Fixed
+
+- `trnrt serve` refuses a `TRNRT_SPEC_SYNTH_AL` that is not a number with a usage error, where it stopped with a
+  traceback, and prints the benchmark-mode banner only once its arguments are accepted.
+- `stop_regex` refuses a pattern whose search could stall the server: one whose time can grow faster than the square
+  of the text's length (nested or overlapping repeats, also on either side of a conditional group with no "no"
+  branch, a possessive repeat or an atomic group after a repeat that can take its characters, a lookaround that can
+  match more than one way or length, an optional or exactly counted empty part, an alternation or an optional part
+  that can itself match the empty text), and one whose quadratic time has too large a factor (16 times a single
+  repeat's for a pattern, 32 for a request's patterns together, counted once for each of its `n` choices, which each
+  search every pattern; a capturing group's marks, a conditional group's test and a lookaround's check after a
+  repeat count toward it, as the matcher runs them again at every character the repeat gives back). Some patterns 0.2.0 admitted are now refused with 400, among them `.*` followed by more
+  than about 15 characters, and a lookahead that can match more than one length, such as `\.(?=\s|$)`; a request of
+  more than 32 choices now takes no `stop_regex`. Measured on the host alone (CPython 3.13 on one Apple M3 Max core;
+  no Neuron SDK or model precision is involved), a search over 2048 characters took, across runs: 13 to 21 ms for
+  `\w+@` over a run of `a`, a single repeat and the cost's unit; 0.21 to 0.34 s for
+  `(?:a|a)(?:a|a)(?:a|a)(?:a|a)\w+@` over a run of `a`, a pattern at the cap of 16
+  (`test_a_requests_stop_regex_patterns_share_one_cost_bound`), so about twice that for a request at its cap, at
+  every streamed piece; and 1.5 s for `(?:.(?!.*@@))+@@` over repeated English text, a lookaround over the rest of
+  the text that 0.2.0 admitted (`test_the_reported_lookaround_patterns_are_refused_for_their_lookaround`).
+- An engine whose full waiting queue refuses the `/health_generate` probe while its steps go on answers 200 `busy`,
+  not 503: it is serving.
+- `/v1/messages` refuses messages that end with an assistant message (a prefill) with 400: the chat template would
+  answer with a new turn instead of continuing it.
+- The unknown-field check on `/v1/chat/completions` and `/v1/completions` takes a field sent as null as unset, as SDKs
+  send null for an argument passed as None. `prompt_cache_retention` is accepted and ignored, as `prompt_cache_key`
+  is, and chat's `modalities` is accepted as `["text"]` and refused with any other modality.
+- A choice that a `stop_regex` match ends counts as a stop, not an abort, in `/v1/stats`, the production log and
+  `/metrics`.
+- `/generate` leaves the stop token that ended a request (EOS or a `stop_token_ids` entry) out of its text when the
+  tokenizer does not mark it special, as the OpenAI endpoints do.
+- A `/flush_cache` whose client goes away while it waits for an idle engine is withdrawn, on the engine and through
+  the router. The router then forgets every engine's prefixes, as it cannot tell which engines flushed first.
+- A worker whose own start fails (its device listing failing on that rank alone, or any other error before it joins
+  the process group) fails the engine's start at once, naming its rank, if it exits while rank 0 still waits for every
+  worker to be ready to join, before or after its own ready. Rank 0 waited for the dead rank until the process group's
+  4-hour timeout. A worker that never gets ready fails the start at that timeout, naming the ranks still pending. One
+  that dies after every worker is ready and before the process group forms is still waited for until that timeout, as
+  in 0.2.0.
+- `serve` gives its engines 300 s together to close after its SIGTERM, enough for the step thread's stop, the
+  bounded tensor-parallel stop and the workers' exit, terminate and kill (it gave each 120 s, and killed the first
+  before its bounded stop ran). Those worker joins now share one deadline per phase, 30 s, 10 s and 10 s: joined one
+  by one, 31 hung workers could take 31 times as long. On Linux a worker is killed when its rank 0 exits, so none
+  outlives its engine holding a NeuronCore.
+- Rank 0's host arena and board close with its engine, after its step thread has stopped, not first among the exit
+  hooks.
+- docs/API.md: `/v1/responses` ignores a field it does not know, where `/v1/chat/completions` refuses it; the page
+  said both refuse. `log_metrics: false` leaves a request out of `/metrics`, `/v1/stats` and the production log; the
+  page named only `/metrics`.
+- docs/CONFIGURATION.md marks the arguments a build ignores: `--kda-shell-max-rows` in balanced and throughput (no KDA
+  shell), and `--plain-bucket-min`, `--dyn-mtp-kv` and `--spec-hysteresis` in latency (no plain decode steps).
+
 ## [0.2.0] - 2026-11-24
 
 Serving APIs for agent clients, and three builds chosen by users per engine in place of release 0.1.0's presets. Rebuild
@@ -44,7 +117,9 @@ builds with `tools/graph_equiv.py` on CPU; the device check of this release's ow
   routing state ([docs/API.md](docs/API.md)).
 - The native `/generate` (also PUT): `text` or `input_ids`, one prompt or a batch, `sampling_params`,
   streaming, output logprobs and request ids. The router routes it by its prompt or session
-  ([docs/API.md](docs/API.md#generate)).
+  ([docs/API.md](docs/API.md#generate)). A `/generate` that is cancelled (its client goes away) or refused (a rid
+  already in use, a full queue) aborts only its own requests, never another live request that holds the same rid,
+  as one from a client that reuses rids could.
 - `/model_info`, `/server_info`, `/get_load`, `/health_generate`, `/abort_request` and `/flush_cache` (and
   their `get_` names), on each engine and on the router, which asks one engine or all of them
   ([docs/API.md](docs/API.md#info-and-admin-endpoints)).
