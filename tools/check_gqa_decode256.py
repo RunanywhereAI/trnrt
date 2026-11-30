@@ -51,9 +51,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pool", type=int, default=2048, help="pages in the cache (the qwen38 build's 8 GiB a rank)")
     ap.add_argument("--heads", type=int, default=3, help="query heads a rank (Qwen3.8-27B at tp 8)")
     ap.add_argument("--short", type=int, default=1, help="rows whose position is within the rung's first page")
-    ap.add_argument("--tol", type=float, default=0.05, help="loose guard: this run measures the registered tolerance's input")
+    ap.add_argument(
+        "--tol", type=float, default=0.05, help="loose guard: this run measures the registered tolerance's input"
+    )
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--baseline", action="store_true", help="also time the torch form's decode attention")
+    ap.add_argument(
+        "--pos-frac",
+        type=float,
+        nargs=2,
+        default=(0.5, 1.0),
+        help="the non-short rows' positions, as a "
+        "fraction of the rung (the early exit gains where the longest row is short of the rung)",
+    )
+    ap.add_argument(
+        "--compare-exit",
+        action="store_true",
+        help="also run the rung-wide form (early_exit 0): its wall, "
+        "and its largest difference from the early-exit form as a share of the largest output",
+    )
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--chain", action="store_true")
     ap.add_argument("--chain-calls", type=int, default=16)
@@ -92,16 +108,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"device setup: {type(e).__name__}: {e}")
         print("NO-RESULT")
         return 2
-    print(f"grid {platform.nki_grid()} (LNC); H {H}, D {D}, page {ps}, pool {args.pool} pages; compiler pin "
-          f"{gd.NKILIB_COMPILER}")
-    opts = {"backend": canonical_neuron_backend(), "fullgraph": True, "dynamic": False,
-            "options": {"compiler_args": neuronx_cc_args(torch.bfloat16, False)}}
+    print(
+        f"grid {platform.nki_grid()} (LNC); H {H}, D {D}, page {ps}, pool {args.pool} pages; compiler pin "
+        f"{gd.NKILIB_COMPILER}"
+    )
+    opts = {
+        "backend": canonical_neuron_backend(),
+        "fullgraph": True,
+        "dynamic": False,
+        "options": {"compiler_args": neuronx_cc_args(torch.bfloat16, False)},
+    }
     scale = D**-0.5
     if args.chain:
         return chain(args, dev, opts, g, scale)
 
     def route(q, k, v, kcache, vcache, table, pos):
         return gd.attend(q, k, v, kcache, vcache, table, pos, ps, scale)
+
+    def route_noexit(q, k, v, kcache, vcache, table, pos):
+        return gd.attend(q, k, v, kcache, vcache, table, pos, ps, scale, early_exit=False)
 
     def route_tapped(q, k, v, kcache, vcache, table, pos, other):
         return gd.attend(q, k, v, kcache, vcache, table, pos, ps, scale), other * 2
@@ -111,7 +136,9 @@ def main(argv: list[str] | None = None) -> int:
         L = table.shape[1] * ps
         tok = (table.unsqueeze(-1) * ps + torch.arange(ps, device=q.device)).reshape(B, L)
         kk, vv = kcache[tok], vcache[tok]
-        bias = torch.where(torch.arange(L, device=q.device).unsqueeze(0) <= pos.unsqueeze(1), 0.0, -1e30).view(B, 1, 1, L)
+        bias = torch.where(torch.arange(L, device=q.device).unsqueeze(0) <= pos.unsqueeze(1), 0.0, -1e30).view(
+            B, 1, 1, L
+        )
         s = torch.einsum("bhgd,blhd->bhgl", q.view(B, 1, H, D), kk).float() * scale + bias
         return torch.einsum("bhgl,blhd->bhgd", torch.softmax(s, dim=-1).to(q.dtype), vv)
 
@@ -130,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         for B in args.rows:
             table = torch.stack([perm[torch.randperm(args.pool - 1, generator=g)[:P]] for _ in range(B)])
             L = P * ps
-            pos = torch.randint(L // 2, L - 1, (B,), generator=g)
+            pos = torch.randint(int(L * args.pos_frac[0]), int(L * args.pos_frac[1]) - 1, (B,), generator=g)
             pos[: min(args.short, B)] = torch.randint(1, ps, (min(args.short, B),), generator=g)
             slot = table[torch.arange(B), pos // ps] * ps + pos % ps
             q = torch.randn(B, H, D, generator=g).bfloat16()
@@ -144,6 +171,14 @@ def main(argv: list[str] | None = None) -> int:
                 o2 = ft(*ins, torch.ones(4).to(dev))[0].cpu()
                 wall = timed(f, ins)
                 base = None
+                nx = None
+                if args.compare_exit:
+                    fx = torch.compile(route_noexit, **opts)
+                    ox = fx(*ins).cpu()
+                    nx = (
+                        timed(fx, ins),
+                        (o.float() - ox.float()).abs().max().item() / max(ox.float().abs().max().item(), 1e-30),
+                    )
                 if args.baseline:
                     fb = torch.compile(torch_form, **opts)
                     base = timed(fb, (q.to(dev), dkc, dvc, table.to(dev), pos.to(dev)))
@@ -158,19 +193,33 @@ def main(argv: list[str] | None = None) -> int:
             ok = finite and neutral and err <= args.tol
             failed |= not ok
             bl = "" if base is None else f"; torch form {base * 1e3:.2f} ms a call"
-            print(f"B {B} P {P} (positions {pos.min().item()}..{pos.max().item()}): first call {first:.0f} s, route "
-                  f"{wall * 1e3:.2f} ms a call{bl}; error {err:.3e} of the largest output; finite {finite}; neutral "
-                  f"recompile bitwise {neutral} -> {'ok' if ok else 'FAIL'}", flush=True)
+            if nx is not None:
+                bl += f"; rung-wide {nx[0] * 1e3:.2f} ms a call (diff {nx[1]:.2e})"
+            print(
+                f"B {B} P {P} (positions {pos.min().item()}..{pos.max().item()}): first call {first:.0f} s, route "
+                f"{wall * 1e3:.2f} ms a call{bl}; error {err:.3e} of the largest output; finite {finite}; neutral "
+                f"recompile bitwise {neutral} -> {'ok' if ok else 'FAIL'}",
+                flush=True,
+            )
     print("NO-RESULT" if no_result else ("FAIL" if failed else "PASS"))
     return 2 if no_result else (1 if failed else 0)
 
 
 def chain(args, dev, opts, g, scale: float) -> int:
-    n, B, P, H, ps, pc = args.chain_calls, args.chain_rows, args.chain_pages, args.heads, args.page_size, args.plant_call
-    if not 1 <= pc < n or B * P >= args.chain_pool:
+    n, B, P, H, ps, pc = (
+        args.chain_calls,
+        args.chain_rows,
+        args.chain_pages,
+        args.heads,
+        args.page_size,
+        args.plant_call,
+    )
+    if not 1 <= pc < n or args.chain_pool <= B * P:
         raise SystemExit("--plant-call in 1 .. calls - 1, and rows x pages must fit the pool (page 0 is the null page)")
     N = args.chain_pool * ps
-    tables = torch.stack([torch.randperm(args.chain_pool - 1, generator=g)[: B * P].reshape(B, P) + 1 for _ in range(n)])
+    tables = torch.stack(
+        [torch.randperm(args.chain_pool - 1, generator=g)[: B * P].reshape(B, P) + 1 for _ in range(n)]
+    )
     pos = torch.stack([torch.randint(ps, P * ps - 1, (B,), generator=g) for _ in range(n)])  # [n, B]
     slots = torch.gather(tables, 2, (pos // ps).unsqueeze(-1)).squeeze(-1) * ps + pos % ps  # [n, B]
     kcs = torch.randn(n, N, 1, D, generator=g).bfloat16()
@@ -215,22 +264,35 @@ def chain(args, dev, opts, g, scale: float) -> int:
         return 2
     og, qg, vg = G
 
-    def emulate_call(i, plant=None):  # call i on G's returned q and v, its cache after the store
+    def emulate_call(i, plant=None, fp32=False):  # call i on G's returned q and v, its cache after the store
         kc, vc = kcs[i].clone(), vcs[i].clone()
         kc[slots[i]] = ks[i].unsqueeze(1)
         vc[slots[i]] = (vg[i] if plant is None else vg[i] + plant).unsqueeze(1)
-        return gd.emulate(qg[i], kc, vc, tables[i], pos[i], args.page_size, scale).float()
+        q = qg[i].float() if fp32 else qg[i]  # emulate returns q's dtype: bf16 rounds the output, fp32 keeps it
+        return gd.emulate(q, kc, vc, tables[i], pos[i], args.page_size, scale).float()
 
-    live = all(bool(torch.isfinite(og[i]).all()) and og[i].abs().max().item() > 1e-3
-               and (i == 0 or not torch.equal(og[i], og[i - 1])) for i in range(n))
+    live = all(
+        bool(torch.isfinite(og[i]).all())
+        and og[i].abs().max().item() > 1e-3
+        and (i == 0 or not torch.equal(og[i], og[i - 1]))
+        for i in range(n)
+    )
     same = {k: all(torch.equal(r[0][i], og[i]) for i in range(n)) for k, r in (("G2", G2), ("T", Tt))}
     errs = [share(og[i], emulate_call(i)) for i in range(n)]
     within = all(e <= args.bar for e in errs)
+    # The plant is sized against the fp32 oracle: at long contexts the step's own value carries ~1e-5 of the softmax, so
+    # a plant's effect can sit below one bf16 ulp of the output, and a bf16-rounded oracle reads every such plant as one
+    # ulp (DEV1-MCL-CH1: unit, x10 and the planted call all 5.814e-3 = 1 ulp of 2.1e-2). Linear in v, so one unit sizes it.
     u = torch.randn(B, D, generator=g)
     clean = emulate_call(pc)
-    unit = share(emulate_call(pc, u.bfloat16()), clean)
+    clean32 = emulate_call(pc, fp32=True)
+    unit = share(emulate_call(pc, u.bfloat16(), fp32=True), clean32)
     plant = (u * (args.plant_target / unit)).bfloat16()
-    induced = share(emulate_call(pc, plant), clean)
+    induced = share(emulate_call(pc, plant, fp32=True), clean32)
+    print(
+        f"  plant sizing (fp32 oracle): unit {unit:.3e}; plant max |.| {plant.float().abs().max().item():.3e}; positions "
+        f"{pos[pc].tolist()}; max |clean| {clean32.abs().max().item():.3e}"
+    )
     try:
         op, qp, vp = device(f, plant)
     except Exception as e:  # noqa: BLE001
@@ -240,16 +302,26 @@ def chain(args, dev, opts, g, scale: float) -> int:
     pattern = "".join("=" if torch.equal(op[i], og[i]) else "x" for i in range(n))
     planted = share(op[pc], clean)
     void = planted >= args.plant_max
-    plant_ok = (pattern == "=" * pc + "x" * (n - pc) and planted > args.bar and torch.equal(qp[pc], qg[pc])
-                and torch.equal(vp[pc], vg[pc]))
+    plant_ok = (
+        pattern == "=" * pc + "x" * (n - pc)
+        and planted > args.bar
+        and torch.equal(qp[pc], qg[pc])
+        and torch.equal(vp[pc], vg[pc])
+    )
     ok = live and same["G2"] and same["T"] and within and plant_ok
-    print(f"chain B {B} x {n} calls ({P}-page tables, {time.time() - t0:.0f} s): every call finite, non-trivial and moved "
-          f"{live}; G == G2 {same['G2']}; G == T (neutral recompile) {same['T']}")
-    print(f"  G vs emulate by call (bar {args.bar:.3e}): {' '.join(f'{e:.2e}' for e in errs)} -> max {max(errs):.3e} "
-          f"{'within' if within else 'BEYOND'}")
-    print(f"  plant at call {pc}: host-induced share {induced:.3e} (target {args.plant_target:.3e}); P vs G by call "
-          f"[{pattern}]; P's call {pc} vs emulate {planted:.3e} -> "
-          f"{'VOID (at or beyond --plant-max)' if void else ('ok' if plant_ok else 'FAIL')}")
+    print(
+        f"chain B {B} x {n} calls ({P}-page tables, {time.time() - t0:.0f} s): every call finite, non-trivial and moved "
+        f"{live}; G == G2 {same['G2']}; G == T (neutral recompile) {same['T']}"
+    )
+    print(
+        f"  G vs emulate by call (bar {args.bar:.3e}): {' '.join(f'{e:.2e}' for e in errs)} -> max {max(errs):.3e} "
+        f"{'within' if within else 'BEYOND'}"
+    )
+    print(
+        f"  plant at call {pc}: host-induced share {induced:.3e} (target {args.plant_target:.3e}); P vs G by call "
+        f"[{pattern}]; P's call {pc} vs emulate {planted:.3e} -> "
+        f"{'VOID (at or beyond --plant-max)' if void else ('ok' if plant_ok else 'FAIL')}"
+    )
     if void and live and same["G2"] and same["T"] and within:
         print("NO-RESULT")
         return 2
