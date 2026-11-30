@@ -245,6 +245,7 @@ def test_the_decode_families_of_each_build():
         "latency": ((), (1, 2, 4, 6, 8)),
         "balanced": ((8, 16, 24), (8, 16, 24)),
         "throughput": ((16, 24), (16, 24)),
+        "qwen38": ((1, 2, 4, 8), (1, 2, 4, 8)),
     }
 
 

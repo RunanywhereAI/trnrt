@@ -67,7 +67,7 @@ def plain_rev() -> int:
 
 
 def test_every_build_needs_the_hardware_dge_knob():
-    assert BUILDS == ["balanced", "latency", "throughput"]
+    assert BUILDS == ["balanced", "latency", "qwen38", "throughput"]
     assert set(cli.PRESET_ENV) == set(BUILDS)
     assert all(cli.PRESET_ENV[p] == {"TRNRT_DMA_HW": "1"} for p in BUILDS)
 
