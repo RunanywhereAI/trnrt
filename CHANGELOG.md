@@ -13,7 +13,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
   match more than one way or length, an optional or exactly counted empty part, an alternation or an optional part
   that can itself match the empty text), and one whose quadratic time has too large a factor (16 times a single
   repeat's for a pattern, 32 for a request's patterns together, counted once for each of its `n` choices, which each
-  search every pattern). Some patterns 0.2.0 admitted are now refused with 400, among them `.*` followed by more
+  search every pattern; a capturing group's marks and a conditional group's test after a repeat count toward it, as
+  the matcher runs them again at every character the repeat gives back). Some patterns 0.2.0 admitted are now refused with 400, among them `.*` followed by more
   than about 15 characters, and a lookahead that can match more than one length, such as `\.(?=\s|$)`; a request of
   more than 32 choices now takes no `stop_regex`. Measured on the host alone (CPython 3.13 on one Apple M3 Max core;
   no Neuron SDK or model precision is involved), a search over 2048 characters took, across runs: 13 to 21 ms for
@@ -36,9 +37,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 - A `/flush_cache` whose client goes away while it waits for an idle engine is withdrawn, on the engine and through
   the router. The router then forgets every engine's prefixes, as it cannot tell which engines flushed first.
 - A worker whose own start fails (its device listing failing on that rank alone, or any other error before it joins
-  the process group) fails the engine's start at once, naming its rank, whether it exits before or after it is ready
-  to join. Rank 0 waited for the dead rank until the process group's 4-hour timeout. A worker that never gets ready
-  fails the start at that timeout, naming the ranks still pending.
+  the process group) fails the engine's start at once, naming its rank, if it exits while rank 0 still waits for every
+  worker to be ready to join, before or after its own ready. Rank 0 waited for the dead rank until the process group's
+  4-hour timeout. A worker that never gets ready fails the start at that timeout, naming the ranks still pending. One
+  that dies after every worker is ready and before the process group forms is still waited for until that timeout, as
+  in 0.2.0.
 - `serve` gives its engines 300 s together to close after its SIGTERM, enough for the step thread's stop, the
   bounded tensor-parallel stop and the workers' exit, terminate and kill (it gave each 120 s, and killed the first
   before its bounded stop ran). Those worker joins now share one deadline per phase, 30 s, 10 s and 10 s: joined one
