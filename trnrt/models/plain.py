@@ -412,8 +412,8 @@ class PlainDecoder(nn.Module):
 
     def post_prefill(self, h, last_index, temperature, top_p, top_k, min_p, noise, board, write_slot,
                      bitmask=None, penalties=None, plp_targets=None):
-        if plp_targets is not None:
-            raise NotImplementedError("prompt logprobs")
+        if plp_targets is not None:  # prompt logprobs: models/plp.py, through _plp at this file's end (no line moves)
+            return _plp(self, h, last_index, temperature, top_p, top_k, min_p, noise, board, write_slot, plp_targets)
         out = self._sample(self._final(h).index_select(0, last_index), temperature, top_p, top_k, min_p, noise,
                            bitmask, penalties)
         board.index_put_((write_slot,), out[:, 0])
@@ -520,3 +520,11 @@ there, after its parameters are materialised (a layer built on the meta device h
     if stray:
         raise RuntimeError(f"{len(stray)} tensors not on {device} after loading, e.g. {stray[:3]}")
     return model.eval()
+
+
+def _plp(model, *args):
+    """PlainDecoder.post_prefill with plp_targets: models/plp.py's scored form, defined there and reached from here so
+    that adding it moved no line of this traced file."""
+    from .plp import scored
+
+    return scored(model, *args)
