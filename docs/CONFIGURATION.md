@@ -29,6 +29,13 @@ docker run ... trnrt serve --model /model --port 8000 --preset throughput   # th
 
 `--preset auto --users N` captures and serves the build its band picks, so give capture the same `--users`.
 
+The other model families ([MODELS.md](MODELS.md)) have builds of their own, which run none of GLM-5.3-Flash's DSA and KDA
+kernel forms:
+
+| Build | Model | Engine | Decode | Running (seats) | Page buckets | KV per rank | Host cache per rank |
+|---|---|---|---|---|---|---|---|
+| `--preset qwen38` | Qwen3.8-27B | tp 8 (8 engines a box: `serve --engines 8`), 262,144-token context, bf16 KV | plain decode, buckets 1,2,4,8 | 8 (16) | 128,512,1024 | 8 GiB | 4 GiB |
+
 ## Arguments
 
 The defaults are the balanced build's. A build sets the arguments below it differs in; an argument given explicitly
