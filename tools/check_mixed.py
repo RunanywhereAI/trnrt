@@ -6,12 +6,23 @@ to --out.
     python tools/check_mixed.py --model DIR --core-base 0 --concurrency 8 --requests 384 --new-tokens 64 \
         --lengths 3840,1500,3000,700,2048,2500,1024,3200,128,192,256,384,128,192,256,384 --turns --out a.json
     python tools/check_mixed.py --compare reference.json a.json
+    TRNRT_DUMP_STATE=dir_a python tools/check_mixed.py ... ; python tools/check_mixed.py --compare-state dir_a dir_b
 
 Prompts are consecutive windows of LONG_TEXT (repeated), 997 tokens apart, their lengths cycling through --lengths, so
 prefill chunks of some requests meet the decodes of others in most steps. --turns adds two follow-up turns per prompt
 that resume from the prefix cache (state checkpoints). --compare prints, per request, whether the outputs are equal and
 where they first differ, the share of output tokens that agree position by position, and the decode-parity verdict.
 Every engine argument (trnrt.__main__.add_engine_args) has the served value as its default.
+
+TRNRT_DUMP_STATE=<dir> (report-only, a recurrent-state family): when a request finishes, every rank saves that request's
+state-pool row (each layer's conv window and recurrent state, StatePool.pools) to <dir>/req<i>.rank<r>.pt, and
+<dir>/index.json maps the request's canonical index to its row, so --compare-state pairs two runs by request, not by
+pool row: per pool, the largest |b - a| over the largest |a|. The ranks > 0 learn one extra message through a wrapper of
+their entry point installed by this tool (_dump_worker); nothing in the engine changes, and a served engine never runs
+it. TRNRT_DUMP_STATE_MAX (default 16) caps the requests dumped (one request's rows: ~19 MB a rank for Qwen3.8-27B at
+tp 8). The rows are read once the request's step returns, after every graph call launched on the rank has finished: with
+overlap scheduling that can include one blind step past the request's end, the same in both runs of a comparison. The
+row is the request's own while concurrency <= the engine's seats (no request waits for a seat).
 """
 
 from __future__ import annotations
@@ -28,6 +39,115 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 # candidate under test
 DP_MEAN, DP_P99 = 0.03, 0.30
 DP_EPS = 1e-3  # relative slack for the fp32 subtraction of the log-sum-exp that turns logits into logprobs
+
+DUMP_MSG = "check_mixed_dump_state"  # the extra message _dump_worker teaches the ranks > 0
+_RANK = 0  # this process's tensor-parallel rank (set by _dump_worker in a spawned rank)
+
+
+def _dump_rows(runner, d: str, tag: str, row: int) -> None:
+    """This rank's row `row` of every state pool to d/tag.rank<r>.pt: {"conv": [...], "rec": [...]}, layer order."""
+    import torch
+
+    runner._settle()  # every graph call launched on this rank has finished: a device read waits only for its own call
+    st = runner.state
+    torch.save({"conv": [p[row].cpu().clone() for p in st.conv], "rec": [p[row].cpu().clone() for p in st.rec]},
+               os.path.join(d, f"{tag}.rank{_RANK}.pt"))
+
+
+def _dump_worker(*args, **kw) -> None:
+    """trnrt.engine.tp.worker_main in a spawned rank, with DUMP_MSG added to what its serve loop executes."""
+    global _RANK
+    import torch
+
+    from trnrt.engine import model_runner as mr
+    from trnrt.engine import tp
+
+    _RANK = int(args[0])
+    exec_ = mr.ModelRunner._exec
+
+    def _exec(self, name, key, host_args):
+        if name == DUMP_MSG:
+            _dump_rows(self, *host_args)
+            return torch.zeros(1)  # serve() reads a first call's output back once
+        return exec_(self, name, key, host_args)
+
+    mr.ModelRunner._exec = _exec
+    tp.worker_main(*args, **kw)
+
+
+class StateDump:
+    """TRNRT_DUMP_STATE: install() before the engine spawns its ranks; track() the running requests before each step;
+    finished() after it; close() writes the index."""
+
+    def __init__(self, d: str, cap: int):
+        self.d, self.cap = d, cap
+        self.rows: dict[str, int] = {}  # request id -> its state row, while it runs
+        self.index: dict[str, dict] = {}
+        os.makedirs(d, exist_ok=True)
+
+    @staticmethod
+    def install() -> None:
+        from trnrt.engine import tp
+
+        tp.worker_main = _dump_worker  # the engine spawns tp.worker_main by attribute (engine.py)
+
+    def track(self, eng, live) -> None:
+        for r in live:
+            try:
+                self.rows[r.rid] = eng.runner.state.row(r)
+            except (KeyError, IndexError):  # not admitted yet: no row
+                pass
+
+    def finished(self, eng, idx: int, r, turn=None) -> None:
+        if idx >= self.cap or r.rid not in self.rows:
+            return
+        tag, row, world = f"req{idx:04d}", self.rows[r.rid], eng.cfg.tp
+        runner = eng.runner
+        if runner.tp_send is not None:
+            runner.tp_send((DUMP_MSG, None, [self.d, tag, row]))
+        _dump_rows(runner, self.d, tag, row)
+        want = [os.path.join(self.d, f"{tag}.rank{k}.pt") for k in range(world)]
+        t0 = time.time()
+        while not all(os.path.exists(f) for f in want):
+            if time.time() - t0 > 300:
+                raise RuntimeError(f"state dump {tag}: ranks missing after 300 s: {[f for f in want if not os.path.exists(f)]}")
+            time.sleep(0.05)
+        self.index[tag] = {"index": idx, "row": row, "prompt_len": r.num_prompt, "output_len": len(r.output_ids),
+                           "turn": turn}
+
+    def close(self, world: int) -> None:
+        with open(os.path.join(self.d, "index.json"), "w") as f:
+            json.dump({"world": world, "requests": self.index}, f, indent=1)
+
+
+def compare_state(a_dir: str, b_dir: str) -> int:
+    """--compare-state: per pool kind (conv, rec), the largest |b - a| / max |a| over the requests both dumped, every
+    rank and layer; per request, its largest rec difference. Report-only: exit 0 unless the dumps do not pair."""
+    import torch
+
+    ia, ib = (json.load(open(os.path.join(x, "index.json"))) for x in (a_dir, b_dir))
+    if ia["world"] != ib["world"]:
+        print(f"world {ia['world']} vs {ib['world']}: the dumps do not pair")
+        return 2
+    tags = sorted(set(ia["requests"]) & set(ib["requests"]))
+    if not tags:
+        print("no request in both dumps")
+        return 2
+    worst = {"conv": 0.0, "rec": 0.0}
+    for tag in tags:
+        per = 0.0
+        for k in range(ia["world"]):
+            a, b = (torch.load(os.path.join(x, f"{tag}.rank{k}.pt")) for x in (a_dir, b_dir))
+            for kind in ("conv", "rec"):
+                for ta, tb in zip(a[kind], b[kind], strict=True):
+                    ta, tb = ta.float(), tb.float()
+                    rel = ((tb - ta).abs().max() / ta.abs().max().clamp_min(1e-30)).item()
+                    worst[kind] = max(worst[kind], rel)
+                    if kind == "rec":
+                        per = max(per, rel)
+        print(f"  {tag} (request {ia['requests'][tag]['index']}): rec {per:.3e}")
+    print(f"state: {len(tags)} requests paired; largest |b - a| / max |a|: rec {worst['rec']:.3e}, conv {worst['conv']:.3e}")
+    return 0
 
 # one passage of ordinary English (written for this check, about 1000 tokens)
 LONG_TEXT = (
@@ -217,7 +337,7 @@ def prompt_sets(tokenizer, lengths: list[int], n: int) -> list:
     return [ids[i * 997 : i * 997 + lengths[i % len(lengths)]] for i in range(n)]
 
 
-def run_turns(eng, prompts: list, reqs: list, n_new: int) -> dict:
+def run_turns(eng, prompts: list, reqs: list, n_new: int, dump: StateDump | None = None) -> dict:
     """--turns: after every prompt, one at a time (so a prefix-cache hit runs on the same path on both sides of a
     comparison), two turns of each: a, its prompt to its prompt-end page boundary + new text, which hits the prompt-end
     checkpoint; b, its prompt + its output + new text, which hits the finish checkpoint. Token ids, so the prefixes match
@@ -236,7 +356,11 @@ def run_turns(eng, prompts: list, reqs: list, n_new: int) -> dict:
             reqs.append(r)
             prompts.append(ids)
             while r.finish_time is None:
+                if dump is not None:
+                    dump.track(eng, [r])
                 eng.step()
+            if dump is not None:
+                dump.finished(eng, len(reqs) - 1, r, turn_of[len(reqs) - 1])
     return turn_of
 
 
@@ -244,6 +368,8 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "--compare":  # --compare REF RUN [--logit-ulp Q]
         q = float(sys.argv[sys.argv.index("--logit-ulp") + 1]) if "--logit-ulp" in sys.argv else None
         sys.exit(compare(sys.argv[2], sys.argv[3], q))
+    if len(sys.argv) > 1 and sys.argv[1] == "--compare-state":  # --compare-state DIR_A DIR_B
+        sys.exit(compare_state(sys.argv[2], sys.argv[3]))
     from trnrt import log
     from trnrt.__main__ import add_engine_args, apply_preset_env, engine_config
 
@@ -286,7 +412,13 @@ def main() -> None:
     from trnrt.engine.request import Request, SamplingParams
 
     conc = args.concurrency
+    dump = None
+    if os.environ.get("TRNRT_DUMP_STATE"):
+        dump = StateDump(os.environ["TRNRT_DUMP_STATE"], int(os.environ.get("TRNRT_DUMP_STATE_MAX", "16")))
+        dump.install()  # before the engine spawns its ranks
     eng = LLMEngine(engine_config(sys.argv[1:], args.core_base))
+    if dump is not None and eng.runner.state is None:
+        raise SystemExit("TRNRT_DUMP_STATE: this model has no recurrent-state pool")
     prompts = prompt_sets(eng.tokenizer, [int(x) for x in args.lengths.split(",")], args.requests or conc)
     n_req = len(prompts)
     if not args.no_warmup:
@@ -311,11 +443,20 @@ def main() -> None:
             at[i] = r
             live.append(r)
             started += 1
+        if dump is not None:
+            dump.track(eng, live)
         eng.step()
+        if dump is not None:
+            idx_of = {id(r): i for i, r in at.items()}
+            for r in live:
+                if r.finish_time is not None:
+                    dump.finished(eng, idx_of[id(r)], r)
         live = [r for r in live if r.finish_time is None]
     wall = time.perf_counter() - t0
     reqs = [at[i] for i in range(n_req)]
-    turn_of = run_turns(eng, prompts, reqs, min(16, args.new_tokens)) if args.turns else {}
+    turn_of = run_turns(eng, prompts, reqs, min(16, args.new_tokens), dump) if args.turns else {}
+    if dump is not None:
+        dump.close(eng.cfg.tp)
     calls: dict = {}
     rows: dict = {}  # decode calls by their batch rows (key[1]): which batch sizes really ran
     for key, n in eng.runner.calls.items():
