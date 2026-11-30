@@ -5,7 +5,8 @@
 Checked on one trn2.48xlarge on 24-25 Nov 2026, on release 0.2.0's code plus the serve fixes and `benchmarks/` added
 after it. Release 0.3.0 then added the experimental model families: new modules under `trnrt/models/` and
 `trnrt/kernels/`, and a dispatch in `trnrt/models/config.py` and `trnrt/models/loader.py` that GLM-5.3-Flash does not
-take. These checks have not been run again on 0.3.0's commit, and `tools/graph_equiv.py` against them is owed:
+take. These checks have not been run again on 0.3.0's commit; `tools/graph_equiv.py` against 0.2.0's capture is owed
+for it:
 
 | Check | Result |
 |---|---|

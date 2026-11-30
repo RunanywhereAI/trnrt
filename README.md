@@ -85,8 +85,8 @@ timed request per run can find it cached), trn2 delivers 0.89-1.00× H200's at 1
 1-8 user points use MTP at InferenceX's golden acceptance length (2.519; trn2's measured acceptance is 2.20): the
 `latency-golden` build, whose output text is not the model's. Prices, AWS Capacity Blocks list, read 24 Nov 2026:
 trn2.48xlarge $2.235 per Trainium2 chip-hour ($35.76 per instance-hour), p5.48xlarge $5.970 per H100-hour, p5e.48xlarge
-$6.866 per H200-hour. Every trn2 point is a run of this repository on 25 Nov 2026 (the 2.20 acceptance dates from
-0.2.0) with
+$6.866 per H200-hour. Every trn2 point is a run of 0.2.0's code with the serve fixes, on 25 Nov 2026 (the 2.20
+acceptance dates from 0.2.0), with
 [benchmarks/](benchmarks/README.md) (the image from `docker/Dockerfile`, Neuron SDK 2.32, and a compile cache built from
 source). GSM8K is 97.4-97.6% on the builds served with real acceptance (strict exact match, 5-shot, all 1,319 problems),
 and each passed a needle test (on its answers; a host-tier restore is not observable on this server). GPU numbers are
