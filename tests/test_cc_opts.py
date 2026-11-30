@@ -38,3 +38,18 @@ def test_glm53_compiles_every_graph_at_O1_in_place_of_O2():
     for kind, rows in (("prefill", 1024), ("decode", 1), ("decode", 16), ("other", 1)):
         assert m.extra_compiler_args(kind, rows) == ("-O1",)
         assert "-O2" not in cc_opts(OPTS, m, BASE, list(m.extra_compiler_args(kind, rows)))["options"]["compiler_args"]
+
+
+def test_qwen38_compiles_only_its_four_row_decode_graphs_at_O1():
+    """Qwen3.8-27B's -O1 is the 4-row decode graphs' alone (the 512- and 1,024-page rungs failed at -O2 with an allocator
+    assertion); every other graph keeps the platform's options, so its key does not move."""
+    from trnrt.models.qwen3_5 import Qwen35ForCausalLM
+
+    m = Qwen35ForCausalLM.__new__(Qwen35ForCausalLM)
+    assert Qwen35ForCausalLM.CC_REPLACE_OPT is True
+    assert m.extra_compiler_args("decode", 4) == ("-O1",)
+    got = cc_opts(OPTS, m, BASE, list(m.extra_compiler_args("decode", 4)))["options"]["compiler_args"]
+    assert "-O2" not in got and got[-1] == "-O1"
+    for kind, rows in (("decode", 1), ("decode", 2), ("decode", 8), ("prefill", 4), ("prefill", 4096), ("other", 4)):
+        assert m.extra_compiler_args(kind, rows) == ()
+        assert cc_opts(OPTS, m, BASE, list(m.extra_compiler_args(kind, rows))) == OPTS
