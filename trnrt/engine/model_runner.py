@@ -618,7 +618,7 @@ class ModelRunner:
                 cc = neuronx_cc_args(kv_dtype, fp8_weights)
 
                 def with_args(base):
-                    return lambda f, extra: torch.compile(f, **dict(opts, options={"compiler_args": base + extra}))
+                    return lambda f, extra: torch.compile(f, **cc_opts(opts, model, base, extra))
 
                 compile_pieces = model_compile(hook, with_args(cc), piece_kind(model))
                 compile_ = model_compile(hook, with_args(cc), lambda f: "other")
@@ -1865,3 +1865,19 @@ def rowclass_page(runner, seqs, B: int, P: int) -> int:
                            "the caller must order the chunk with rowclass_order")
     runner.rc_fallbacks += 1
     return pick_bucket(P + 1, tuple(sorted(runner.page_buckets)))
+
+
+def cc_opts(opts: dict, model, base: list, extra: list) -> dict:
+    """torch.compile options for a graph of `model` with its extra_compiler_args: the platform's and model type's
+    arguments, then the extra ones. A model with CC_REPLACE_OPT whose extra arguments name an optimization level (-O<n>)
+    gets that level instead of the platform's -O2, not after it: with both on one command line neuronx-cc 2.27 still ran
+    part of the compile at -O2 (its backend logged --optlevel 2). Without CC_REPLACE_OPT, or with no -O<n> in extra, the
+    arguments are base + extra, so a model whose hook returns () compiles, and is keyed, exactly as before. Defined at the
+    file's end, so that adding it moved no line of the code above."""
+
+    def is_opt(a: str) -> bool:
+        return a.startswith("-O") and a[2:].isdigit()
+
+    if getattr(model, "CC_REPLACE_OPT", False) and any(is_opt(a) for a in extra):
+        base = [a for a in base if not is_opt(a)]
+    return dict(opts, options={"compiler_args": list(base) + list(extra)})
