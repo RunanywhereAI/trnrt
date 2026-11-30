@@ -20,10 +20,12 @@ The batch forms, told apart by the block table: decode table [B, P], bias [B, 1,
 token each); chunk table [P], bias [1, 1, C, L], x [C, H] (one sequence). bias is 0 for visible keys and -1e30 for
 masked ones.
 
-Head-dim-256 prefill kernel route (opt-in, not yet run on a device): with TRNRT_QWEN_ATTN256=1 in the environment when this
-module is first imported, the chunk form of a layer the kernel takes (prefill256_takes: on a device, head_dim 256, one KV
-head a rank, a bf16 cache) runs its attention as kernels/gqa_prefill256.py, which masks by position and reads the cache
-segment by segment: no bias (models/qwen3_5.py then hands the layers a placeholder for it) and no gather of the rung.
+Head-dim-256 kernel routes (opt-in): with TRNRT_QWEN_ATTN256=1 in the environment when this module is first imported, the
+chunk form of a layer the kernel takes (prefill256_takes: on a device, head_dim 256, one KV head a rank, a bf16 cache)
+runs its attention as kernels/gqa_prefill256.py, which masks by position and reads the cache segment by segment; and the
+decode form (decode256_takes) as kernels/gqa_decode256.py, which reads the block-table cache directly. Neither needs the
+bias (models/qwen3_5.py then hands the layers a placeholder for it) or a gather of the rung. The decode route has not
+been run on a device.
 """
 
 from __future__ import annotations
@@ -47,6 +49,16 @@ def prefill256_takes(model, layer, device: torch.device, C: int) -> bool:
     from ..kernels import gqa_prefill256
 
     return gqa_prefill256.takes(device, layer.spec.head_dim, layer.nkv, model.page_size, C)
+
+
+def decode256_takes(model, layer, device: torch.device, B: int, P: int) -> bool:
+    """Whether a decode step of B rows over P pages of this attention layer runs kernels/gqa_decode256.py: the opt-in is
+    set, the cache is bf16 and the kernel takes the shapes."""
+    if not ATTN256 or getattr(model, "fp8_max", None) is not None:
+        return False
+    from ..kernels import gqa_decode256
+
+    return gqa_decode256.takes(device, layer.spec.head_dim, layer.nkv, layer.nh, model.page_size, B, P)
 
 
 def kv_heads_per_rank(num_kv_heads: int, tp: int) -> int:
@@ -153,6 +165,13 @@ def attend(model, layer, x: torch.Tensor, positions: torch.Tensor, slot_mapping:
         from ..kernels import gqa_prefill256
 
         o = gqa_prefill256.attend(q, layer.k_cache, layer.v_cache, table, positions[:1], model.page_size, scale)
+        o = o.reshape(T, nh * hd) * torch.sigmoid(gate)
+        return F.linear(o, layer.o)
+    if table.dim() == 2 and decode256_takes(model, layer, x.device, T, table.shape[1]):  # the step through the kernel
+        from ..kernels import gqa_decode256
+
+        o = gqa_decode256.attend(q, k[:, 0], v[:, 0], layer.k_cache, layer.v_cache, table, positions, model.page_size,
+                                 scale)
         o = o.reshape(T, nh * hd) * torch.sigmoid(gate)
         return F.linear(o, layer.o)
     kc = model._load(layer.k_cache, table)  # [(B,) L, nkv, hd]
