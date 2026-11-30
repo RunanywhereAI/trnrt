@@ -135,12 +135,12 @@ EXPECTED = {
     "glm53": {
         **COMMON,
         "tp": 64,
-        "max_model_len": 131_072,
-        "prefill_page_buckets": (64, 512),
+        "max_model_len": 4096,
+        "prefill_page_buckets": (16,),
         "max_num_seqs": 16,
         "max_running": 16,
         "decode_batch_buckets": (1, 2, 4, 8, 16),
-        "page_buckets": (64, 256, 512),
+        "page_buckets": (16,),
         "kv_cache_gb": 3.0,
         "state_checkpoints": 0,
         "state_seats": 16,
@@ -540,3 +540,22 @@ def test_the_docs_document_the_builds():
         assert s in doc, s
     for old in cli.DEPRECATED:
         assert f"`{old}`" in doc, old
+
+
+def test_every_glm53_graph_shape_has_a_device_selection():
+    """GLM-5.3's indexer selects on a NeuronCore through kernels/dsa_topk.py and refuses a shape the kernel does not hold
+    (models/mla_rope.select), so every decode bucket x page bucket and every prefill bucket x prefill page bucket of its
+    build whose keys exceed index_topk must be within the kernel's limit, or the build would be refused at capture."""
+    from trnrt.kernels import dsa_topk
+
+    ecfg = _cfg("--preset", "glm53")
+    ps, topk = ecfg.page_size, 2048  # GLM-5.3's index_topk
+    shapes = [(b, p * ps) for b in ecfg.decode_batch_buckets for p in ecfg.resolved_page_buckets()]
+    shapes += [(c, p * ps) for c in ecfg.resolved_prefill_token_buckets() for p in ecfg.resolved_prefill_page_buckets()]
+    selected = [(rows, keys) for rows, keys in shapes if keys > topk]
+    assert selected, "the build's shapes never select: the check would be vacuous"
+    assert all(dsa_topk.supported(rows, keys) for rows, keys in selected), [
+        (rows, keys) for rows, keys in selected if not dsa_topk.supported(rows, keys)
+    ]
+    # the limit bites: the build's earlier 131,072-token page bucket would not have been held at 16 decode rows
+    assert not dsa_topk.supported(16, 512 * ps)

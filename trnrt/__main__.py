@@ -173,20 +173,23 @@ PRESETS["qwen38"] = {
 # rank of weights (16 GiB without the vocab-parallel head), leaving ~5-8 GiB for the KV cache and the runtime. Its
 # experts run expert-parallel, 4 whole FP8 experts a rank through kernels/moe_ep.py (PRESET_ENV TRNRT_GLM_MOE_EP): the
 # torch expert path is a host loop that cannot be traced. Its KV cache is FP8, one 576-wide latent row a token
-# replicated on every rank (46.5 KiB a token with the indexer keys), so a rank holds ~65K tokens per GiB; it has no
-# recurrent state, so no state checkpoints and no host tier. Decode buckets 1-16.
+# replicated on every rank (46.5 KiB a token with the indexer keys), so a rank holds ~22.5K tokens per GiB; it has no
+# recurrent state, so no state checkpoints and no host tier. Decode buckets 1-16. The context is what the device
+# selection of its indexer holds today (models/mla_rope.select, kernels/dsa_topk.py: a row in at most 4,096 scores per
+# partition, so a 1,024-row prefill chunk over at most 4,096 keys): 4,096 tokens, until a two-stage selection serves
+# longer rows. tests/test_builds.py checks every graph shape of this build against the kernel's limit.
 PRESETS["glm53"] = {
     **_NO_SPEC,
     "tp": 64,
-    "max_model_len": 131_072,
+    "max_model_len": 4096,
     "page_size": 256,
     "kv_cache_dtype": "fp8",
     "kv_cache_gb": 3.0,
     "max_num_seqs": 16,
     "max_running": 16,
     "decode_buckets": (1, 2, 4, 8, 16),
-    "page_buckets": (64, 256, 512),
-    "prefill_page_buckets": (64, 512),
+    "page_buckets": (16,),
+    "prefill_page_buckets": (16,),
     "state_checkpoints": 0,
     "state_seats": 16,
     "host_cache_gb": 0.0,
