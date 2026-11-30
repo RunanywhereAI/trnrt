@@ -271,3 +271,39 @@ def test_layer_graphs_carry_the_selection_through_the_scratch(ref_dir, groups):
         piecewise = model._head(model._final(hid))
     assert torch.equal(piecewise, whole)
     assert len({model.layer_kind(i) for i in range(6)}) == 4  # layers 0, 1, 4 and the shared 2, 3, 5: four kinds
+
+
+def _scores(B, Q, L, visible, seed):
+    """Index scores as the indexer makes them: fp32, relu-weighted (many exact zeros and ties), plus the additive
+    visibility (NEG_INF past each row's `visible` keys)."""
+    g = torch.Generator().manual_seed(seed)
+    s = torch.relu(torch.randn(B, Q, L, generator=g)).round(decimals=1)  # coarse values: ties at the threshold
+    vis = torch.where(torch.arange(L) < torch.tensor(visible).view(B, Q, 1), 0.0, mla_rope.NEG_INF)
+    return s + vis, vis
+
+
+@pytest.mark.parametrize(("B", "Q", "L", "keep"), [(1, 1, 4096, 2048), (16, 1, 4096, 2048), (1, 64, 1024, 256)])
+def test_the_device_selection_takes_the_cpu_selections_visible_keys(B, Q, L, keep):
+    """On a NeuronCore the indexer selects through kernels/dsa_topk.py (here its CPU emulation, the kernel's reference),
+    on the CPU through topk.topk_mask. Of the visible keys they take the same set, under the same tie rule (the lowest
+    index among the scores equal to the threshold), including rows with fewer visible keys than `keep`, where the kernel
+    takes every visible key and nothing else."""
+    visible = [[keep // 3 if (b + q) % 3 == 1 else L] for b in range(B) for q in range(Q)]  # some rows below `keep`
+    index, vis = _scores(B, Q, L, [v[0] for v in visible], seed=B * 100 + Q)
+    dev = mla_rope.select(index, keep, kernel=True)
+    cpu = mla_rope.select(index, keep, kernel=False)
+    seen = vis == 0
+    assert torch.equal(dev & seen, cpu & seen)
+    assert not (dev & ~seen).any()  # the kernel never selects an invisible key
+    assert torch.equal(cpu, topk_mod.reference_mask(index, keep))  # and the CPU form is the tie rule spelled out
+    ties = (index == index.masked_fill(~cpu, float("inf")).amin(-1, keepdim=True)) & seen
+    assert (ties.sum(-1) > (ties & cpu).sum(-1)).any(), "no row split a tie at its threshold: the tie rule is untested"
+
+
+def test_the_device_selection_refuses_a_row_the_kernel_does_not_hold():
+    """No silent fallback to the bisection on a NeuronCore (slow to compile, and inexact on the device for wide-range
+    scores): a shape past the kernel's limit is refused, naming the shape."""
+    index, _ = _scores(16, 1, 131072, [131072] * 16, seed=1)
+    with pytest.raises(NotImplementedError, match="131072 keys for 16 query rows"):
+        mla_rope.select(index, 2048, kernel=True)
+    assert mla_rope.select(index, 2048, kernel=False).sum(-1).eq(2048).all()  # the CPU path still selects

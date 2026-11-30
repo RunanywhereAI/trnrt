@@ -262,6 +262,34 @@ def index_scores(d: IndexerSpec, q, w, kI, vis) -> torch.Tensor:
     return torch.einsum("bqh,bqhl->bql", w, torch.relu(s)) + vis
 
 
+def select(index: torch.Tensor, keep: int, kernel: bool) -> torch.Tensor:
+    """The indexer's selection, boolean [B, Q, L]: the `keep` best-scored keys of each row (index already carries the
+    additive visibility). On a NeuronCore (kernel) it is GLM-5.3-Flash's exact NKI selection (kernels/dsa_topk.py, kp 1,
+    no tail) wherever that kernel holds the row; elsewhere, and on the CPU, the counting mask of models/topk.py. Both
+    take the same set of visible keys under the same tie rule (lowest index among ties). The kernel never selects an
+    invisible key, while topk_mask fills a row with fewer than `keep` visible keys up to `keep` with invisible ones;
+    the visibility masks those in attention, and IndexShare's published indices pad such a row with position 0, which
+    every row sees and has selected already, so the attended set is the same either way. Why the kernel on the device:
+    the mask's 48-round bisection is a long chain of compares that neuronx-cc (2.27) compiles slowly (a 4-layer GLM-5.3
+    decode graph with three of them sat in its Simplifier for over 15 minutes at -O1, where one layer's took 127 s), and
+    the bisection's square roots made it inexact on the device for scores spanning many binades (trn1, 2026-10). So a
+    shape the kernel does not hold is refused on the device (when its graph is traced: at capture, or at warmup), not
+    run through the bisection."""
+    if not kernel:
+        return _topk.topk_mask(index, keep)
+    from ..kernels import dsa_topk
+
+    B, Q, L = index.shape
+    if not dsa_topk.supported(B * Q, L):
+        raise NotImplementedError(
+            f"GLM-5.3's indexer selection over {L} keys for {B * Q} query rows has no device kernel: kernels/dsa_topk.py "
+            f"holds a row in at most {dsa_topk.MAX_W} scores per partition (rows x pieces <= 128). Serve smaller page "
+            "buckets or decode buckets (the glm53 build's are within it)"
+        )
+    add = dsa_topk.select(index, keep)  # 0 where selected, NEG_INF where not
+    return add >= add.new_zeros(())  # a tensor constant: a float literal can lower through f64 (NCC_ESPP004)
+
+
 def attention(model, layer, x, positions, slot_mapping, table, bias):
     """The attention block of an MLA layer over the paged cache, for a decode batch (table [B, P], bias [B, 1, 1, L])
     and a prefill chunk (table [P], bias [1, 1, C, L]); x [T, H] is already normalised. Writes the layer's cache rows
@@ -289,7 +317,7 @@ def attention(model, layer, x, positions, slot_mapping, table, bias):
             q_r, q_n = qI
             qI4 = (q_r.view(B, Q, d.n_heads, -1), q_n.view(B, Q, d.n_heads, -1))
             index = index_scores(d, qI4, wI.view(B, Q, d.n_heads), vc[..., dr:], vis)
-            sel = _topk.topk_mask(index, d.topk)
+            sel = select(index, d.topk, kernel=x.device.type != "cpu")
             if layer.publish:
                 layer.dsa_topk[:T] = _topk.mask_indices(sel, d.topk).reshape(T, d.topk).to(torch.int32)
         else:
