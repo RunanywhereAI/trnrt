@@ -9,6 +9,8 @@ the CPU arithmetic are what that measurement assumed).
 - Engram's key and value are two products with weights transposed at load, never a split of one product.
 - above 512 rows (a prefill chunk) the mHC collapse and expand sum one stream at a time, with no [rows, hc, hc, dim]
   temporary; a decode step keeps the broadcast form.
+- the deferred cache writes are one plain index_copy_ per tensor (no amax scatter): every destination a flush names twice
+  takes equal values, or is a null-page slot nothing reads.
 - every graph compiles with -O1 after the platform's arguments, and a prefill graph with the 30M instruction limit too
   (the model's extra_compiler_args, applied by the runner per graph kind and rows); a model without the hook, or whose
   hook returns nothing, compiles every graph with the arguments it had.
@@ -361,3 +363,68 @@ def test_a_prefill_chunk_has_no_stream_by_stream_temporary(rows):
     wide = (1, rows, 4, 4, 64) in expand
     product = sum(s == (1, rows, 4, 64) for s in collapse) > 0
     assert (wide, product) == ((False, False) if rows > D.HC_LEAN_ROWS else (True, True)), (expand, collapse)
+
+
+# ----------------------------------------------------------------------------------------------- the flush
+def test_the_flush_graph_is_index_copies_only(tiny):
+    """A traced flush holds index_copy (and the concatenations), no scatter_reduce: the combined write is the form that
+    ran right on trn2, and the amax scatter's lowering there is unknown."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from tests.test_deepseek_v41_engine import staged_caches
+
+    def flush(target):
+        staged_caches(target).flush()
+        return target
+
+    ops = {str(n.target) for n in make_fx(flush)(torch.zeros(6, 2)).graph.nodes if n.op == "call_function"}
+    assert any("index_copy" in o for o in ops) and not any("scatter" in o for o in ops), ops
+
+
+def test_a_destination_a_flush_names_twice_takes_equal_values_or_is_a_null_page_slot(tiny, monkeypatch):
+    """The flush's invariant (EngineCaches.flush), on the real calls: chunked prefill with padding and an in-chunk
+    checkpoint, the warmup's prefill (state row 0 for its row and its checkpoint), decode at B = 2 and 3, and a padded
+    batch of 3 (state row 0, a null-page slot). Within each tensor's queue, a destination named twice either carries
+    bit-equal rows every time, or is a slot of the null page (rows below page_size of a paged tensor)."""
+    from tests.family_harness import Harness
+    from tests.test_deepseek_v41_engine import load
+    from trnrt.models import dsv41_engine as E
+
+    path, _, _ = tiny
+    real = E.EngineCaches.flush
+    checked = {"state": 0, "null page": 0}
+
+    def check(self):
+        for tag, (_, slots, vals) in self._pending.items():
+            slot, val = torch.cat(slots), torch.cat(vals)
+            for d in slot.unique():
+                rows = val[slot == d]
+                if len(rows) < 2:
+                    continue
+                if tag.startswith(("comp:", "index_k:")):  # a paged tensor: a dead piece's null-page slot
+                    assert int(d) < self.ps, (tag, int(d))
+                    checked["null page"] += 1
+                else:
+                    assert all(torch.equal(rows[0], r) for r in rows[1:]), (tag, int(d))
+                    checked["state"] += 1
+        real(self)
+
+    monkeypatch.setattr(E.EngineCaches, "flush", check)
+    h = Harness(load(path), page_size=4, num_pages=64, seqs=3, ckpt_rows=2)
+    seqs = prompts((17, 12, 9), 31)
+    for s, ids in enumerate(seqs):
+        h.prefill(ids[:7], seq=s, bucket=8)
+        h.prefill(ids[7:], start=7, seq=s, bucket=16, ckpt=(4, 4) if s == 0 else None)
+    h.prefill([0] * 8, seq=0, row=0, bucket=8, ckpt=(8, 0))  # the warmup's form: row 0 for both
+    cur = [len(ids) for ids in seqs]
+    for b in (2, 3):
+        h.decode([5 + s for s in range(b)], cur[:b], seqs=list(range(b)))
+        cur[:b] = [c + 1 for c in cur[:b]]
+    pos = torch.tensor([cur[0], cur[1], 0])
+    table = torch.zeros(3, 8, dtype=torch.int64)
+    for b in range(2):
+        table[b, : len(h.pages(b)[:8])] = torch.tensor(h.pages(b)[:8])
+    slot = torch.stack([h._slots(b, pos[b : b + 1])[0] for b in range(2)] + [torch.tensor(1)])
+    ngram = h.ngram([(0, cur[0], [3]), (1, cur[1], [4])], 3)
+    h.model.decode_logits(torch.tensor([3, 4, 0]), pos, table, pos + 1, slot, torch.tensor([1, 2, 0]), **ngram)
+    assert checked["state"] > 0 and checked["null page"] > 0, checked  # both cases occur

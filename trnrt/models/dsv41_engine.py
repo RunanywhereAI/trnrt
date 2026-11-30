@@ -50,23 +50,23 @@ attention of a whole chunk against every cached entry, is larger than the layer 
 device path would want the runner to cut at index layers, or the selection carried between graphs.
 
 Write form. A graph that writes one tensor from several places (a ring per layer, the open groups per source and half,
-a request's row and its checkpoint row) is a pattern to avoid on the device: the design keeps each tensor to one write
-per graph, after its last read (not yet run there; the CPU validates the values, not the device schedule).
-`EngineCaches` therefore has a deferred form: every write of the graph is queued under a string tag and `flush()`,
-called once after the last layer, writes each tensor with ONE flat `index_copy_` of the concatenated rows. It is used
-for a prefill chunk (always: each ring layer, open group and history row is written for the request's row and for the
-checkpoint row) and for decode at B >= 2; decode at B = 1 keeps its in-place writes. Grouping is by tag, never by
-`id(tensor)`: an id() of a tensor in traced code makes the tracer guard on that tensor's identity, which is avoided.
-The values written are the same as in place (the CPU caches are bit-equal, tests/test_deepseek_v41_engine.py). What is
-deferred, and why no read of the graph needs it:
+a request's row and its checkpoint row), with reads of it between the writes, went wrong on trn2 once a step had two or
+more rows: a later layer's ring entries landed in an earlier layer's slots. All the reads first, then ONE combined flat
+`index_copy_` per tensor, was right. `EngineCaches` therefore has a deferred form: every write of the graph is queued
+under a string tag and `flush()`, called once after the last layer, writes each tensor with ONE flat `index_copy_` of
+the concatenated rows. It is used for a prefill chunk (always: each ring layer and open group is written for the
+request's row and for the checkpoint row) and for decode at B >= 2; decode at B = 1 keeps its in-place writes. Grouping
+is by tag, never by `id(tensor)`: an id() of a tensor in traced code makes the tracer guard on that tensor's identity,
+which is avoided. The values written are the same as in place (the CPU caches are bit-equal,
+tests/test_deepseek_v41_engine.py). What is deferred, and why no read of the graph needs it:
 - the window ring [rows, layers, W, D] and the open groups: a layer reads only its own ring entry and a source's
   open-group entry, and reads each before its single write; no entry is written and then read again in the same graph.
 - the paged compressed latents and index keys of each key source: a layer that reads them in the graph takes the entries
   produced in this same graph from their in-graph values (`dsv41_attn._substitute`, which overrides exactly the
   entries a source writes), so no read depends on the write having landed; entries the graph does not write are read
   as they were, and no graph reads a cache after scattering into it.
-Several padded decode rows share the scratch state row and the null page's slots: the rows they write there are equal
-(or never read), so the order within one `index_copy_` does not matter.
+No two writes of one flush that carry DIFFERENT values share a destination that is read (`flush`), so the plain
+`index_copy_` needs no ordering between them.
 
 Not served: speculative decoding (the checkpoint's draft head is not part of this model), mixed batches, an FP8 KV
 cache, experts other than the dense slots of the XLA path, attention tensor parallelism that differs from tp (DP
@@ -184,18 +184,21 @@ class EngineCaches(A.Caches):
         entry[2].append(vals)
 
     def flush(self) -> None:
-        """The deferred writes, after every read of the graph: ONE flat index_copy_ per tensor, of the rows in the order
-        of the calls that queued them. index_copy_ leaves a destination that appears twice in its index undefined, so
-        every row of a destination written more than once carries the value of the LAST queued row of that destination:
-        whichever copy lands, the later value does, as it would in place. The shapes are static (no row is dropped) and
-        nothing is sorted: an amax scatter of the queue positions over the tensor's rows finds each destination's last
-        queued row. Whether that scatter lowers on the device is not known (not run there)."""
+        """The deferred writes, after every read of the graph: ONE flat index_copy_ per tensor of the concatenated rows,
+        in the order of the calls that queued them, as the combined write that ran right on trn2 does. index_copy_
+        leaves a destination that appears twice in its index undefined, and no write here needs an order, because a
+        destination is named twice in one flush only where any order gives the same bytes or nobody reads them:
+        - state rows (ring, open groups): a live row is a request's own state row, and a request is in a call once,
+          so live writes never share one. A destination repeats only at the scratch row 0, which padded decode rows
+          share (and the warmup's prefill, whose row and checkpoint row are both 0); a row that writes there has no
+          live position, so every such write carries what row 0 held before the graph: equal values.
+        - pages (compressed latents, index keys): a live entry goes to its own token slot of a page its request owns,
+          and entries are distinct. A dead one goes to slots 1 .. page_size - 1 of the null page in turn, where several
+          may meet with different values; nothing reads those slots unmasked (a padded row reads slot 0 only, and a
+          real row's null-page entries are past its reach, zeroed before any matmul).
+        The CPU applies the rows in order, as the immediate form does, so its caches stay bit-equal to that form's."""
         for target, slots, vals in self._pending.values():
-            slot, val = torch.cat(slots), torch.cat(vals)
-            order = torch.arange(slot.numel(), device=slot.device)
-            last = torch.full((target.shape[0],), -1, dtype=order.dtype, device=slot.device)
-            last = last.scatter_reduce(0, slot, order, reduce="amax")  # each destination's last queued row
-            target.index_copy_(0, slot, val[last[slot]])
+            target.index_copy_(0, torch.cat(slots), torch.cat(vals))
         self._pending.clear()
 
     def write(self, group: str, key: int, idx: torch.Tensor, val: torch.Tensor, live: torch.Tensor) -> None:

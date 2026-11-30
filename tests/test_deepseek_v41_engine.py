@@ -603,6 +603,8 @@ def test_a_dead_compressed_write_stays_in_the_null_page_even_at_page_size_one():
 
 
 def staged_caches(target):
+    """Three queued writes of one tensor, a destination named more than once only with equal values (the flush's
+    invariant: EngineCaches.flush)."""
     import types
 
     from trnrt.models import dsv41_engine as E
@@ -612,15 +614,14 @@ def staged_caches(target):
     c = E.EngineCaches(m, torch.zeros(1, 1, dtype=torch.long), torch.zeros(1, dtype=torch.long), step, defer=True)
     dev = target.device
     c._stage("t", target, torch.tensor([1, 4, 2], device=dev), torch.tensor([[1.0, 1], [4, 4], [2, 2]], device=dev))
-    c._stage("t", target, torch.tensor([2, 1, 5], device=dev), torch.tensor([[20.0, 20], [10, 10], [5, 5]], device=dev))
-    c._stage("t", target, torch.tensor([1], device=dev), torch.tensor([[11.0, 11]], device=dev))  # a third write of 1
+    c._stage("t", target, torch.tensor([2, 0, 5], device=dev), torch.tensor([[2.0, 2], [7, 7], [5, 5]], device=dev))
+    c._stage("t", target, torch.tensor([1], device=dev), torch.tensor([[1.0, 1]], device=dev))  # a second write of 1
     return c
 
 
-def test_a_flush_gives_every_write_of_a_destination_the_last_value(monkeypatch):
-    """index_copy_ leaves a destination that appears twice in its index undefined: every queued row of a destination written
-    more than once carries the LAST queued value, so whichever lands, the later value does; all rows are kept (static
-    shapes)."""
+def test_a_flush_is_one_plain_index_copy_per_tensor_in_queue_order(monkeypatch):
+    """Every queued row of a tensor, concatenated in queue order, in ONE index_copy_: no row dropped (static shapes), no
+    reordering, no dedupe."""
     target = torch.zeros(6, 2)
     c = staged_caches(target)
     seen, real = [], torch.Tensor.index_copy_
@@ -632,10 +633,9 @@ def test_a_flush_gives_every_write_of_a_destination_the_last_value(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "index_copy_", spy)
     c.flush()
     ((index, source),) = seen
-    assert index.tolist() == [1, 4, 2, 2, 1, 5, 1] and not c._pending  # every row kept, in queue order
-    for dest, last in ((1, 11.0), (2, 20.0), (4, 4.0), (5, 5.0)):
-        assert (source[index == dest][:, 0] == last).all(), dest  # every copy of a destination carries its last value
-    assert target[:, 0].tolist() == [0.0, 11.0, 20.0, 0.0, 4.0, 5.0]
+    assert index.tolist() == [1, 4, 2, 2, 0, 5, 1] and not c._pending
+    assert source[:, 0].tolist() == [1.0, 4.0, 2.0, 2.0, 7.0, 5.0, 1.0]
+    assert target[:, 0].tolist() == [7.0, 1.0, 2.0, 0.0, 4.0, 5.0]
 
 
 def test_a_flush_has_static_shapes():
@@ -644,7 +644,7 @@ def test_a_flush_has_static_shapes():
     target = torch.zeros(6, 2)
     c = staged_caches(target)
     torch.compile(c.flush, backend="eager", fullgraph=True)()
-    assert target[:, 0].tolist() == [0.0, 11.0, 20.0, 0.0, 4.0, 5.0]
+    assert target[:, 0].tolist() == [7.0, 1.0, 2.0, 0.0, 4.0, 5.0]
 
 
 # ------------------------------------------------------------------------------------- released numerics
