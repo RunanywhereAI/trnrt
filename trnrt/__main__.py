@@ -159,9 +159,10 @@ PRESETS["qwen38"] = {
     "max_num_seqs": 16,
     "max_running": 2,
     # Decode buckets 1 and 2 only, at most 2 running a engine: on trn2 (neuronx-cc 2.27) the whole-model decode graph of 8
-    # rows at the 128-page rung stalled ("missing collectives status") on its first call after the 2-row graph of the
-    # 1,024-page rung had run, with the attention's early exit on or off; the 1- and 2-row graphs ran clean in every
-    # order, interleaved with prefill (docs/KNOWN_ISSUES.md). 8 engines x 2 is 16 users a box in flight.
+    # rows at the 128-page rung and the 2-row graphs of the 128- and 1,024-page rungs cannot all execute in one engine:
+    # whichever runs last stalls ("missing collectives status"), with the attention's early exit on or off; the 1- and
+    # 2-row graphs ran clean in every order, interleaved with prefill (docs/KNOWN_ISSUES.md). 8 engines x 2 is 16 users
+    # a box in flight.
     "decode_buckets": (1, 2),
     "page_buckets": (128, 512, 1024),
     "prefill_page_buckets": (128, 1024),

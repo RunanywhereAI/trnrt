@@ -26,18 +26,19 @@ in [RESULTS.md](RESULTS.md):
 | Outputs on the device | Byte-identical to that build's on 384 of 384 requests |
 | The README's two-engine serve | Passed end to end |
 
-## Qwen3.8-27B: the 8-row decode graph at the 32K window stalls after a 2-row step at the 256K window
+## Qwen3.8-27B: three decode graphs cannot all run in one engine
 
-On trn2 (Neuron SDK 2.32: neuronx-cc 2.27, runtime 2.34), Qwen3.8-27B's whole-model decode graph of 8 rows at the 128-page
-rung (32,768 tokens) stalls on its first call after the 2-row decode graph of the 1,024-page rung (262,144 tokens) has run:
-every rank waits for its collectives ("missing collectives status", no MODEL_STOP within 31 s, Sequencer BAD_OPCODE) and
-the engine exits. The same graph runs clean when it runs first, after the 1-row graph of the 1,024-page rung, or after the
-8-row graph there; the 8-row graphs of the 512- and 1,024-page rungs run clean after it. Turning off the head_dim-256
-attention's early exit (`trnrt/kernels/gqa_decode256.py`) does not change it.
+On trn2 (Neuron SDK 2.32: neuronx-cc 2.27, runtime 2.34), three of Qwen3.8-27B's whole-model decode graphs cannot all
+execute in one engine: the 2-row graphs of the 128- and 1,024-page rungs (32,768 and 262,144 tokens) and the 8-row graph
+of the 128-page rung. Whichever of the three executes last stalls on its first execution: every rank waits for its
+collectives ("missing collectives status", no MODEL_STOP within 31 s, Sequencer BAD_OPCODE) and the engine exits. Loading
+the graphs is not enough, they must execute; in any order, any two of them run clean, and every other combination tried
+ran clean (the 8-row graphs of the 512- and 1,024-page rungs, the 1-row graphs, the 4-row graphs). Turning off the
+head_dim-256 attention's early exit (`trnrt/kernels/gqa_decode256.py`) does not change it.
 
 So the `qwen38` build serves decode buckets 1 and 2 only, with at most 2 requests running per engine (`--max-running`):
-16 in flight on a box of 8 engines, the rest waiting. The 1- and 2-row graphs ran clean in every order, interleaved with
-prefill, at every rung.
+16 in flight on a box of 8 engines, the rest waiting. Each engine's warmup executes every graph it serves once, which is
+where a stall would show; the build's warmups and long-context checks ran clean.
 
 ## Prompt processing: a small share of sparse-attention selections are inexact
 
