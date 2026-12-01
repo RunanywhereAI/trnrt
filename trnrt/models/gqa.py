@@ -25,8 +25,8 @@ TRNRT_QWEN_ATTN256_PREFILL=1 the chunk form of a layer the kernel takes (prefill
 head a rank, a bf16 cache) runs its attention as kernels/gqa_prefill256.py, which masks by position and reads the cache
 segment by segment; with TRNRT_QWEN_ATTN256_DECODE=1 the decode form (decode256_takes) runs as kernels/gqa_decode256.py,
 which reads the block-table cache directly. Neither needs the
-bias (models/qwen3_5.py then hands the layers a placeholder for it) or a gather of the rung. The decode route has not
-been run on a device.
+bias (models/qwen3_5.py then hands the layers a placeholder for it) or a gather of the rung. Both routes have run on
+a trn2 device (docs/RESULTS.md).
 """
 
 from __future__ import annotations
@@ -46,8 +46,8 @@ ATTN256_DECODE = os.environ.get("TRNRT_QWEN_ATTN256_DECODE") == "1"
 
 def prefill256_takes(model, layer, device: torch.device, C: int) -> bool:
     """Whether a chunk of C rows of this attention layer runs kernels/gqa_prefill256.py: the opt-in is set, the cache
-    is bf16 (no fp8 scales: model.fp8_max None) and the kernel takes the shapes."""
-    if not ATTN256_PREFILL or getattr(model, "fp8_max", None) is not None:
+    is bf16 (model.dtype, and no fp8 scales: model.fp8_max None) and the kernel takes the shapes."""
+    if not ATTN256_PREFILL or getattr(model, "fp8_max", None) is not None or model.dtype != torch.bfloat16:
         return False
     from ..kernels import gqa_prefill256
 
@@ -56,8 +56,8 @@ def prefill256_takes(model, layer, device: torch.device, C: int) -> bool:
 
 def decode256_takes(model, layer, device: torch.device, B: int, P: int) -> bool:
     """Whether a decode step of B rows over P pages of this attention layer runs kernels/gqa_decode256.py: the opt-in is
-    set, the cache is bf16 and the kernel takes the shapes."""
-    if not ATTN256_DECODE or getattr(model, "fp8_max", None) is not None:
+    set, the cache is bf16 (model.dtype, no fp8 scales) and the kernel takes the shapes."""
+    if not ATTN256_DECODE or getattr(model, "fp8_max", None) is not None or model.dtype != torch.bfloat16:
         return False
     from ..kernels import gqa_decode256
 

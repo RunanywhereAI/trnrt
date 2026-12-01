@@ -120,7 +120,7 @@ def test_takes_the_qwen_tp8_chunk_on_the_device_only():
 
 def test_the_route_is_off_by_default(monkeypatch):
     class M:
-        fp8_max, page_size = None, 256
+        fp8_max, page_size, dtype = None, 256, torch.bfloat16
 
     class L:
         spec, nkv = type("S", (), {"head_dim": 256})(), 1
@@ -134,7 +134,9 @@ def test_the_route_is_off_by_default(monkeypatch):
         assert importlib.reload(gqa).ATTN256_PREFILL is True
         assert gqa.prefill256_takes(M(), L(), torch.device("meta"), 4096) is True
         assert gqa.prefill256_takes(M(), L(), torch.device("cpu"), 4096) is False
-        M.fp8_max = 448.0
+        M.dtype = torch.float32
+        assert gqa.prefill256_takes(M(), L(), torch.device("meta"), 4096) is False  # a float32 cache: the torch form
+        M.dtype, M.fp8_max = torch.bfloat16, 448.0
         assert gqa.prefill256_takes(M(), L(), torch.device("meta"), 4096) is False  # an fp8 cache keeps the torch form
     finally:
         monkeypatch.undo()

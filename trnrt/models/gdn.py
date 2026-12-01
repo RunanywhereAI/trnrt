@@ -32,7 +32,7 @@ masked scan. Decode, the CPU and every other shape keep the torch path, and with
 The kernel's arithmetic is checked on the host against `chunk_scan` (delta_rule.emulate); the route itself has not
 been run on a device.
 
-Decode kernel route (opt-in, not yet run on a device): with TRNRT_QWEN_GDN_DECODE_KERNEL=1 in the environment when this
+Decode kernel route (opt-in, checked on a trn2 device): with TRNRT_QWEN_GDN_DECODE_KERNEL=1 in the environment when this
 module is first imported, the decode form of a layer the kernel takes (on a device, 128-dim heads, the value heads a
 multiple of the key heads) runs the recurrence as one NKI kernel (kernels/gdn_decode.py), which reads q and k per key
 head (before the repeat_interleave below), reads and writes the state rows in place and returns the output.

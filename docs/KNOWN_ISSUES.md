@@ -55,11 +55,6 @@ to move no other graph, and the DeepSeek-V4.1-Flash one until it is checked on t
   Their prefill graphs are not warmed, so compile them ahead of time with the rest. The longest-prefix-match order counts
   cached pages such a request cannot reuse. On a model without a vocabulary-parallel head, or at tensor parallelism 1,
   the target's rank is counted by `sampler.score_rows`, a form not yet compiled on a device.
-- **Qwen3.8-27B's head_dim-256 attention routes check for an FP8 cache but not for bf16.** A float32 run with
-  `TRNRT_QWEN_ATTN256_PREFILL` or `TRNRT_QWEN_ATTN256_DECODE` set (the `qwen38` build sets both) would hand a float32
-  cache to bf16-only kernels. Run float32 with both unset.
-- **`trnrt/models/gdn.py`'s docstring** still calls the Gated DeltaNet decode kernel route "not yet run on a device"; it
-  has ([RESULTS.md](RESULTS.md#qwen38-27b)).
 - **GLM-5.3's router with more than one expert group.** A padded row's group score overflows to -inf before the group
   top-k. The index is clamped, so nothing reads out of range, and GLM-5.3 has one group, so its build never takes this
   step.

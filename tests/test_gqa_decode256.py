@@ -220,7 +220,7 @@ def test_the_decode_route_is_off_by_default_and_has_its_own_knob(monkeypatch):
     from trnrt.models import gqa
 
     class M:
-        fp8_max, page_size = None, 256
+        fp8_max, page_size, dtype = None, 256, torch.bfloat16
 
     class L:
         spec, nkv, nh = type("S", (), {"head_dim": 256})(), 1, 3
@@ -234,6 +234,10 @@ def test_the_decode_route_is_off_by_default_and_has_its_own_knob(monkeypatch):
         assert importlib.reload(gqa).ATTN256_DECODE is True
         assert gqa.decode256_takes(M(), L(), torch.device("meta"), 8, 128) is True
         assert gqa.decode256_takes(M(), L(), torch.device("cpu"), 8, 128) is False
+        M.dtype = torch.float32
+        assert gqa.decode256_takes(M(), L(), torch.device("meta"), 8, 128) is False  # a float32 cache: the torch form
+        M.dtype, M.fp8_max = torch.bfloat16, 448.0
+        assert gqa.decode256_takes(M(), L(), torch.device("meta"), 8, 128) is False  # an fp8 cache keeps the torch form
     finally:
         monkeypatch.undo()
         importlib.reload(gqa)
