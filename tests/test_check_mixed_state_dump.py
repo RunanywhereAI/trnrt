@@ -105,7 +105,7 @@ def test_every_rank_dumps_its_own_heads_paired_by_request(cm, tiny, tmp_path, ca
     assert [idx["requests"][t]["index"] for t in sorted(idx["requests"])] == [0, 1, 2]
     for t, e in idx["requests"].items():
         r0, r1 = (torch.load(os.path.join(a, f"{t}.rank{k}.pt")) for k in (0, 1))
-        assert len(r0["rec"]) == len(r1["rec"]) == 3 and len(r0["conv"]) == 3  # the 3 Gated DeltaNet layers
+        assert len(r0["rec"]) == len(r1["rec"]) == len(r0["conv"]) == len(r1["conv"]) == 3  # 3 Gated DeltaNet layers
         assert all(x.shape == (2, 16, 24) and x.dtype == torch.float32 for x in r0["rec"] + r1["rec"])
         assert all(torch.equal(x, y) for x, y in zip(r0["rec"], live0[e["index"]], strict=True))  # rank 0's live row
         assert not torch.equal(r0["rec"][0], r1["rec"][0])  # rank 1 wrote its own heads, not rank 0's
@@ -119,3 +119,10 @@ def test_every_rank_dumps_its_own_heads_paired_by_request(cm, tiny, tmp_path, ca
     assert cm.compare_state(a, b) == 0
     out = capsys.readouterr().out
     assert "rec 0.000e+00," not in out and "req0001 (request 1): rec 1." in out
+    with open(os.path.join(b, "index.json")) as f:
+        other = json.load(f)
+    other["requests"]["req0002"]["prompt_len"] += 1  # a run of other prompts: its dumps must not pair with these
+    with open(os.path.join(b, "index.json"), "w") as f:
+        json.dump(other, f)
+    assert cm.compare_state(a, b) == 2
+    assert "req0002" in capsys.readouterr().out

@@ -161,6 +161,11 @@ def compare_state(a_dir: str, b_dir: str) -> int:
     if not tags:
         print("no request in both dumps")
         return 2
+    keys = ("index", "prompt_len", "output_len", "turn")  # not "row": each run puts a request in its own pool row
+    odd = [t for t in tags if any(ia["requests"][t].get(k) != ib["requests"][t].get(k) for k in keys)]
+    if odd:
+        print(f"{odd[0]}: {ia['requests'][odd[0]]} vs {ib['requests'][odd[0]]}: the dumps do not pair")
+        return 2
     worst = {"conv": 0.0, "rec": 0.0}
     for tag in tags:
         per = 0.0
@@ -393,7 +398,7 @@ def score_requests(eng, prompts: list, ref: list, whole: frozenset = frozenset()
         rec = {
             "prompt_len": len(p),
             "output_ids": top,
-            "text": eng.tokenizer.decode(top),
+            "text": eng.tokenizer.decode(top) if eng.tokenizer is not None else "",  # a token-id-only engine
             "logprobs": [[float(row[3][0]), [int(t) for t in row[2]], [float(v) for v in row[3]]] for row in rows],
             "plp": [[float(row[0]), int(row[1]), [int(t) for t in row[2]], [float(v) for v in row[3]]] for row in rows],
             "where": ["prefill score"] * n,

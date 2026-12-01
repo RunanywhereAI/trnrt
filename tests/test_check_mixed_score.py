@@ -1,7 +1,7 @@
 """tools/check_mixed.py's prompt-logprob scoring (score_requests, --score) and its decode-vs-prefill statistic
 (compare_plp, --compare-plp) on the tiny Qwen3.5 model at tp 1 on the CPU: a free greedy run scored through the prefill
-path passes the registered bars, a planted logprob shift fails the mean and p99, and a planted confident divergence fails
-on its own.
+path passes the registered bars, a planted uniform logprob shift fails the mean, two large ones fail the p99 alone, and a
+planted confident divergence fails on its own. Scoring needs no tokenizer.
 """
 
 from __future__ import annotations
@@ -101,7 +101,16 @@ def test_its_pool_is_compares(cm, runs, capsys):
     assert abs(mean - got["mean"]) < 5e-5 and abs(p99 - got["p99"]) < 5e-5, (pool, got)
 
 
-def test_a_logprob_shift_fails_the_mean_and_p99(cm, runs, tmp_path):
+def _pool(out: str) -> tuple[float, float]:
+    """The pooled mean and p99 compare_plp printed."""
+    import re
+
+    line = next(ln for ln in out.splitlines() if ln.startswith("pool:"))
+    mean, p99 = (float(x) for x in re.search(r"mean ([0-9.e-]+), p99 ([0-9.e-]+)", line).groups())
+    return mean, p99
+
+
+def test_a_logprob_shift_fails_the_mean(cm, runs, tmp_path, capsys):
     _fp, sp_, free, _ = runs
     bad = copy.deepcopy(free)
     for r in bad:
@@ -109,7 +118,39 @@ def test_a_logprob_shift_fails_the_mean_and_p99(cm, runs, tmp_path):
             x[0] -= 0.05
     p = tmp_path / "shifted.json"
     p.write_text(json.dumps({"requests": bad}))
+    capsys.readouterr()
     assert cm.compare_plp(str(p), sp_, page=4, rungs=(4, 8, 32)) == 1
+    mean, p99 = _pool(capsys.readouterr().out)
+    assert mean > 0.03 and p99 <= 0.3  # a uniform 0.05 nat: past the mean's bar, within the p99's
+
+
+def test_two_large_shifts_fail_the_p99_alone(cm, runs, tmp_path, capsys):
+    """Two positions 0.4 nat off: the pooled mean stays within its bar, the p99 (the second largest of ~30) does not."""
+    _fp, sp_, free, _ = runs
+    bad = copy.deepcopy(free)
+    for x in bad[1]["logprobs"][1:3]:
+        x[0] -= 0.4
+    p = tmp_path / "spiked.json"
+    p.write_text(json.dumps({"requests": bad}))
+    capsys.readouterr()
+    assert cm.compare_plp(str(p), sp_, page=4, rungs=(4, 8, 32)) == 1
+    mean, p99 = _pool(capsys.readouterr().out)
+    assert mean <= 0.03 and p99 > 0.3
+
+
+def test_scoring_needs_no_tokenizer(cm):
+    """A token-id-only engine (LLMEngine.tokenizer None) still scores: the record's text is empty."""
+
+    from types import SimpleNamespace
+
+    class Eng:
+        tokenizer = None
+
+        def generate(self, prompts, sp):
+            return [SimpleNamespace(prompt_logprobs={q: (-0.5, 1, [7, 8], [-0.5, -1.0]) for q in range(1, 6)})]
+
+    (rec,) = cm.score_requests(Eng(), [[1, 2, 3]], [{"output_ids": [4, 5]}])
+    assert rec["text"] == "" and rec["output_ids"] == [7, 7]
 
 
 def test_a_confident_divergence_fails_alone(cm, runs, tmp_path, capsys):
