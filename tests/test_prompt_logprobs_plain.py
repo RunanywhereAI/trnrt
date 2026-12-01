@@ -96,3 +96,27 @@ def test_no_prompt_logprobs_no_scored_call(tiny):
         assert any(k[-1] == "plp" for k in eng.runner.calls)
     finally:
         eng.close()
+
+
+def test_prompt_logprobs_the_prefill_would_refuse_are_refused_when_added():
+    """A model other than the plain decoder (GLM-5.3-Flash's decoder raises NotImplementedError in its prefill), or a
+    token mask or penalties beside them (ModelRunner.prefill raises): refused by add_request (a 400), never mid-step."""
+    from types import SimpleNamespace
+
+    from trnrt.engine import engine as E
+    from trnrt.models.decoder import DecoderForCausalLM
+    from trnrt.models.plain import PlainDecoder
+
+    eng = E.LLMEngine.__new__(E.LLMEngine)
+    eng.cfg = SimpleNamespace(structured_outputs=True, penalties=True)
+    eng.model = DecoderForCausalLM.__new__(DecoderForCausalLM)
+    with pytest.raises(ValueError, match="plain decoder's models, not by DecoderForCausalLM"):
+        eng.add_request([1, 2, 3], SamplingParams(prompt_logprobs=1))
+    eng.model = PlainDecoder.__new__(PlainDecoder)
+    for sp in (
+        SamplingParams(prompt_logprobs=1, min_tokens=2),
+        SamplingParams(prompt_logprobs=1, presence_penalty=0.5),
+    ):
+        with pytest.raises(ValueError, match="beside a token mask"):
+            eng.add_request([1, 2, 3], sp)
+    eng._check_prompt_logprobs(SamplingParams(prompt_logprobs=1))  # the plain decoder alone passes

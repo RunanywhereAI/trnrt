@@ -53,9 +53,8 @@ to move no other graph, and the DeepSeek-V4.1-Flash one until it is checked on t
   `dsv41` build's graphs is not yet checked on a device.)
 - **Prompt logprobs (`SamplingParams.prompt_logprobs`) are for the engine API only**; the HTTP API refuses the field.
   Their prefill graphs are not warmed, so compile them ahead of time with the rest. The longest-prefix-match order counts
-  cached pages such a request cannot reuse. A model other than the plain decoder fails at its first prefill rather than
-  when the request is added. On a model without a vocabulary-parallel head, or at tensor parallelism 1, the target's
-  rank is counted over a boolean tensor, a form not yet compiled on a device.
+  cached pages such a request cannot reuse. On a model without a vocabulary-parallel head, or at tensor parallelism 1,
+  the target's rank is counted by `sampler.score_rows`, a form not yet compiled on a device.
 - **Qwen3.8-27B's head_dim-256 attention routes check for an FP8 cache but not for bf16.** A float32 run with
   `TRNRT_QWEN_ATTN256_PREFILL` or `TRNRT_QWEN_ATTN256_DECODE` set (the `qwen38` build sets both) would hand a float32
   cache to bf16-only kernels. Run float32 with both unset.

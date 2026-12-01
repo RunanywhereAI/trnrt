@@ -215,7 +215,7 @@ def score_rows(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     N = NUM_TOP_LOGPROBS
     lse = logsumexp_large(logits)
     tgt = torch.gather(logits, 1, targets.unsqueeze(1))
-    rank = (logits > tgt).sum(dim=1, keepdim=True).to(logits.dtype) + torch.ones_like(tgt)
+    rank = (logits > tgt).float().sum(dim=1, keepdim=True).to(logits.dtype) + torch.ones_like(tgt)
     vals, idx = topk_large(logits, N)
     return torch.cat([rank, tgt - lse, idx[:, :N].to(logits.dtype), vals[:, :N] - lse], dim=1)
 

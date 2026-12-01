@@ -495,6 +495,8 @@ class LLMEngine:
         why = unsupported(params, self.cfg.structured_outputs, self.cfg.penalties)
         if why:  # before anything is built or queued: the request never reaches a step
             raise ValueError(f"{why} is not supported; send the request without it")
+        if params.prompt_logprobs is not None:
+            self._check_prompt_logprobs(params)
         self.scheduling.check_priority(priority)
         req = Request(rid or f"req-{next(self._ids)}", list(prompt_ids), params, session_id=session_id)
         req.priority = priority
@@ -507,6 +509,24 @@ class LLMEngine:
         if displaced is not None:
             self.runner.forget(displaced)
         return req
+
+    def _check_prompt_logprobs(self, params: SamplingParams) -> None:
+        """Refuse prompt logprobs the prefill would refuse mid-step (ValueError, a 400): only the plain decoder's models
+        score them (models/plain.py PlainDecoder.post_prefill; GLM-5.3-Flash's decoder raises NotImplementedError), and
+        never beside a token mask or penalties (ModelRunner.prefill)."""
+        from ..models.plain import PlainDecoder
+
+        model = getattr(self, "model", None)
+        if not isinstance(model, PlainDecoder):
+            raise ValueError(
+                f"prompt logprobs are scored only by the plain decoder's models, not by {type(model).__name__}; "
+                "send the request without them"
+            )
+        if params.needs_mask or params.has_penalties:
+            raise ValueError(
+                "prompt logprobs beside a token mask (guided decoding, a thinking budget, min_tokens) or penalties are "
+                "not supported; send the request without one of them"
+            )
 
     def flush_cache(self) -> None:
         """Drop every cached prefix (device pages and the host cache)."""
