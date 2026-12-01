@@ -337,6 +337,131 @@ With trn2's real acceptance (the `latency` build; about 2.2 accepted tokens per 
 - **GPUs, 8K/1K:** the sweeps of InferenceX PRs #4926 and #4927 (MTP off) and #4913 and #4914 (MTP on).
 - GPU numbers are from InferenceX's public runs. This page reports no accuracy score for them, and we did not check them.
 
+## The model families on Trainium2
+
+On one trn2.48xlarge, 30 Nov - 1 Dec 2026: Neuron SDK 2.32 (neuronx-cc 2.27.5334, libtorch-neuronx-lite
+2.11.0.1.0.1284), the image from `docker/Dockerfile` at this release's code, real weights at the revisions the code names.
+Each family runs its own build ([CONFIGURATION.md](CONFIGURATION.md)); each graph was compiled ahead of time on host CPUs
+by the capture and compile of [DEPLOY.md](DEPLOY.md), and every device run loaded them with the cache-hit assertion on.
+What each model's status means is in [MODELS.md](MODELS.md).
+
+### How correctness was checked
+
+The device runs bf16. The reference is the same engine on the host CPU in fp32. Two statistics, with their bars fixed
+before each run:
+
+- token agreement: greedy free runs of the same prompts, the share of output tokens equal to the reference's (bar 0.95);
+- the mean |difference| between the device's and the reference's logprobs of the reference's tokens, up to each prompt's
+  first difference (bar 0.05).
+
+At long contexts, where no CPU reference fits, the device is compared with itself: the logprob a decode step gave each
+token against the logprob a prefill of the same text gives it (bars: mean 0.03, p99 0.3, no divergence where both top-1
+margins exceed 0.5 nat). Accuracy is GSM8K by InferenceX's eval ([accuracy/gsm8k.sh](../benchmarks/accuracy/gsm8k.sh))
+and the needle ([accuracy/needle.py](../benchmarks/accuracy/needle.py)).
+
+### Qwen3.8-27B
+
+The `qwen38` build: 8 engines of 8 ranks (`trnrt serve --engines 8`), its Gated DeltaNet decode, head_dim-256 attention,
+fp32 head and vocabulary-parallel sampler; decode buckets 1 and 2, at most 2 running per engine
+([KNOWN_ISSUES.md](KNOWN_ISSUES.md#qwen38-27b-three-decode-graphs-cannot-all-run-in-one-engine)).
+
+All 64 layers, one engine, 16 prompts of 128-2,048 tokens, 32 new tokens each, 8 in flight, against the CPU in fp32:
+
+| Device build | Agreement | Mean \|dlogprob\| (decode / prefill) | |
+|---|---|---|---|
+| bf16 vocabulary head (release 0.3.0's form) | 0.926 (474 of 512) | 0.0080 / 0.0045 | agreement below the bar: every divergence an exact tie of the device's bf16 logits |
+| fp32 vocabulary head | 0.998 (511 of 512) | 0.0050 / 0.0036 | pass |
+| fp32 head and the four kernels (the `qwen38` build's code, 8 rows a step) | 0.979 (501 of 512) | 0.0045 / 0.0034 | pass |
+
+Per prompt length, the 8-in-flight run was no further from the reference than 1 in flight (mean |dlogprob| per band
+within 1.05x). The kernels kept the recurrent state as close to fp32 as the torch forms: the median over the 48 Gated
+DeltaNet layers of the mean |state - fp32| was 0.999x the torch forms' for the recurrent state and 1.04x for the
+convolution window, no layer above 1.1x.
+
+Long contexts, the served decode buckets, real text (this repository's sources), prompts of 512 to 200,000 tokens, 64 new
+tokens each:
+
+| Page rung | Positions | Mean | p99 | Max | Divergences |
+|---|---|---|---|---|---|
+| 128 pages (up to 32,768 tokens) | 192 | 0.0056 | 0.0294 | 0.0372 | 0 |
+| 512 pages (up to 131,072) | 192 | 0.0050 | 0.0503 | 0.1689 | 0 |
+| 1,024 pages (up to 262,144) | 128 | 0.0032 | 0.0249 | 0.0354 | 0 |
+| all | 512 | 0.0048 | 0.0372 | 0.1689 | 0 |
+
+GSM8K (1,319 problems, 5-shot, strict match, thinking at the template's default, up to 16,384 output tokens, 16 in
+flight): **97.42%** (± 0.44; flexible extract 97.42%). InferenceX reports 97.04% for Qwen3.8-27B-FP8 on H100. The needle
+(its defaults: a 90,327-token document, codes at depths 0.1, 0.5 and 0.9): **3 of 3** right cold and again after 48
+churn documents of the same length. The revisit read none of its prompt from the prefix cache (the churn had evicted
+it), so it recomputed the document; a restore from the host tier was not exercised.
+
+AgentX on the same serve ([AGENTX.md](AGENTX.md)): agentx-harness 1.0.12 on a separate client, the public trace set,
+scored with InferenceX's definitions per 16 chips (the whole box). The points ran in the order 32, 16, 8 users, every
+engine's prompt cache flushed before each. `--max-context-length 262144` is the model's own context; the harness handles
+the trace's longer requests itself.
+
+| Users | Profiled minutes | Requests / min | Tokens/s per chip | P90 tok/s per user | First token p50 / p90 | Prompt read from the cache | Tokens per $ (millions): AWS Capacity Block / SemiAnalysis's rate |
+|---|---|---|---|---|---|---|---|
+| 32 | 60 (1,532 requests) | 25.3 | 2,297 | 24.2 | 9.9 s / 76.6 s | 93.4% | 3.70 / 14.26 |
+| 16 | 60 (1,209 requests) | 20.1 | 1,969 | 25.4 | 1.3 s / 20.7 s | 94.0% | 3.17 / 12.22 |
+| 8 | 30 (379 requests) | 12.5 | 1,258 | 24.8 | 1.7 s / 18.2 s | 94.8% | 2.03 / 7.81 |
+
+*Prompt read from the cache: the share of the profiled requests' input tokens the server reported as cached
+(`usage.prompt_tokens_details.cached_tokens`). P90 tok/s per user: 1 / the p90 inter-token latency, InferenceX's
+interactivity. Tokens per $: total tokens (input, cached input included, and output) at AWS's Capacity Block list price
+for trn2.48xlarge, $2.235 per chip-hour (read 24 Nov 2026, the basis of the comparison with H100 and H200 above), and at
+SemiAnalysis's rate for trn2, $0.58 per chip-hour (the basis of the MTP table above). With at most 2 running per engine,
+a box decodes 16 requests at once; at 32 users the rest wait. Every point is a valid submission by the harness's
+own check, with no errors and no request skipped for its length. The 8-user point ran 30 minutes, to end within the
+run's time window.*
+
+At 32 users the first-token p90 (77 s) is the queue for those 16 seats; 4 running per engine is the lever there, once
+4-row decode runs beside the other graphs ([KNOWN_ISSUES.md](KNOWN_ISSUES.md#qwen38-27b-three-decode-graphs-cannot-all-run-in-one-engine)).
+
+### GLM-5.3
+
+The `glm53` build: one engine of 64 ranks, the experts expert-parallel, FP8 KV, 4,096 tokens, every graph at `-O1`. No CPU
+reference of the whole model fits a host (about 3 TB in fp32), so the comparison runs the first 4 layers (3 dense, 1
+MoE), 4 prompts of 128-2,048 tokens, 32 new tokens:
+
+| Device against | Mean \|dlogprob\| (decode / prefill) | Agreement |
+|---|---|---|
+| the CPU in fp32 with fp32 KV (the check) | 0.026 / 0.029 | 0.758 |
+| the CPU in fp32 with FP8 KV | 0.018 / 0.018 | 0.703 |
+| control, no device: the CPU with FP8 KV against fp32 KV | 0.023 / 0.035 | 0.594 |
+
+The logprobs pass. Agreement does not: four layers of GLM-5.3 give a near-uniform next-token distribution (top-1 margins
+of 0.005-0.05 nat where runs part), and the CPU alone, differing only in its KV dtype, agrees 0.594, so at this depth the
+statistic does not separate the device from rounding. The whole model runs: 16 requests at once, every logprob finite,
+coherent text. HBM of the fullest NeuronCore: 20.65 GiB of 24 (18.11 tensors, 0.89 DMA rings, 0.75 shared scratchpad,
+0.61 code). Decode step, device time: 84.8 ms at 1 row (p10 84.0, p90 85.3), 366.2 ms at 16 rows (p10 351.2, p90 400.8).
+GSM8K is pending: at 4,096 tokens a thinking-mode answer is cut short, and a full run at that step time would take about
+12 hours.
+
+### DeepSeek-V4.1-Flash
+
+The `dsv41` build: one engine of 64 ranks, 4,096 tokens, the experts on the XLA path, without the released activation
+roundings. The first 4 layers, 4 prompts of 128-2,048 tokens, 32 new tokens:
+
+| Against the CPU in fp32 | Mean \|dlogprob\| (decode / prefill) | p99 | Agreement |
+|---|---|---|---|
+| the device (bf16) | 0.031 / 0.004 | 0.44 | 0.766 |
+| control, no device: the CPU in bf16 | 0.067 | 0.51 | 0.594 |
+
+The logprobs pass. The device's outliers (up to 0.51 nat at early decode steps) are bf16 arithmetic: the CPU in bf16 has
+larger ones, so agreement below the bar is not the device. HBM of the fullest NeuronCore: 6.55 GiB at 4 layers. The whole
+model waits on the experts' FP8 layout: as bf16 slots they do not fit a rank.
+
+### GLM-5.3-Flash did not move
+
+`tools/graph_equiv.py`, this release's code against release 0.2.0's capture, each of the three builds, every graph and
+every rank:
+
+| Build | Pairs | Distinct graphs | Differ | Every rank's ordered cache keys |
+|---|---|---|---|---|
+| balanced | 1,312 | 122 | 0 | identical |
+| throughput | 1,216 | 110 | 0 | identical |
+| latency | 3,424 | 269 | 0 | identical |
+
 ## Methodology
 
 - **Tokens** per second or per minute count input, cached input included, and output, summed over both engines. AgentX
