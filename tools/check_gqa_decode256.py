@@ -82,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--plant-max", type=float, default=2.013e-2, help="registered: 3 E_dec")
     args = ap.parse_args(argv)
     ps, H = args.page_size, args.heads
+    if max(args.pages) >= args.pool:  # the table would hold only pool - 1 pages: a shorter rung than it reports
+        ap.error(f"--pages {max(args.pages)} needs --pool above it (page 0 is the null page), not {args.pool}")
 
     from trnrt import platform
 
