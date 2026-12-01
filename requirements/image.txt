@@ -1,0 +1,16 @@
+# Image dependencies for docker/Dockerfile: the two packages the image upgrades
+# over its base, installed with `pip install --no-deps --require-hashes -r
+# requirements/image.txt`.
+#
+# Only these two lines: the base already holds their shared dependencies
+# (transformers 5.17.0's base requirements are the same names as 5.15.0's, the
+# version in the base image), and --no-deps means no base package is
+# reinstalled. The hashes cover the wheel pip installs on CPython 3.13 /
+# Linux x86_64 plus the sdist, so a source fallback still verifies.
+# Re-hash with the commands in requirements/README.md.
+transformers==5.17.0 \
+    --hash=sha256:78ec1ce21579b38dfb83950a0658cd119f87212a2fcfdff478096ce9d6c03801 \
+    --hash=sha256:a153be279169b55b92d8000bf4af294aed684503d091cca7804da2dd8a9de000
+tokenizers==0.23.3 \
+    --hash=sha256:376851d22bcf9d650a5c3090bb83e6cf9e895fbf0595369fa4cd43c1f69b5f87 \
+    --hash=sha256:cded33237c77caeef62944d32aa9a7ef42bdce2b3497e18d137e072a8c4be438

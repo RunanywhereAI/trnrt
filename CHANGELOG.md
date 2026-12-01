@@ -40,6 +40,11 @@ identical ([docs/RESULTS.md](docs/RESULTS.md)). Rebuild the compile cache for th
   handed a float32 cache to bf16-only kernels.
 - Qwen3.8-27B: the vocabulary head's logits were bf16, which rounded near-tied logits into exact ties; greedy agreement
   with an fp32 reference over 512 tokens (64 layers, 8 in flight) went from 0.926 to 0.998 with an fp32 head.
+- CI and the image install nothing unpinned (issue #35): every `pip install` in `ci.yml`, `release.yml`
+  and `docker/Dockerfile` that downloads packages reads a hash-locked file under `requirements/` with
+  `--require-hashes`, and the package builds run with `--no-isolation` so the setuptools backend comes from
+  the same locked file. The two installs of the local checkout (`pip install -e .` in `ci.yml`,
+  `pip install /opt/trnrt` in the Dockerfile) download nothing. The image's base was already pinned by digest.
 
 ### Added
 

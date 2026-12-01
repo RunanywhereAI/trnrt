@@ -1,0 +1,22 @@
+# CPU test environment for the test job in ci.yml: CPU torch, the image's
+# transformers and tokenizers, and trnrt's runtime and test dependencies.
+#
+# Hash-locked: install with `pip install --require-hashes -r requirements/test.txt`,
+# then `pip install --no-deps --no-build-isolation -e .` for the package itself:
+# an editable install has no hash to pin, and setuptools (the build backend,
+# pinned below) is already installed by the locked file, so the editable
+# install fetches nothing. Regenerate with:
+# pip-compile --generate-hashes --allow-unsafe requirements/test.in
+# (Python 3.13, the version CI runs; see requirements/README.md).
+#
+# The locked file drops pip-compile's `-e file://...` line for trnrt itself
+# (and the stale `# WARNING` block about it): the package is installed
+# separately, from the checkout, as above.
+--extra-index-url https://download.pytorch.org/whl/cpu
+-e .[test]
+setuptools==84.2.1
+# torch stays == 2.15.0+cpu: an unpinned torch lets a regeneration pick the
+# newest build across both indexes, which may be CUDA instead of CPU.
+torch==2.15.0+cpu
+transformers==5.17.0
+tokenizers==0.23.3
