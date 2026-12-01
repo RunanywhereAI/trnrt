@@ -29,7 +29,13 @@ identical ([docs/RESULTS.md](docs/RESULTS.md)). Rebuild the compile cache for th
   - its build prefills in chunks of at most 1,024 rows: a 4,096-row chunk's per-head index scores made its graphs too
     large for a NeuronCore's HBM.
 - DeepSeek-V4.1-Flash: its Engram key and value weights are transposed on the host (a Neuron device tensor refuses
-  `.contiguous()` of a transposed slice), and its build runs the experts on the XLA path, the only one its port has.
+  `.contiguous()` of a transposed slice), and its build runs the experts on the XLA path, the only one its port has. Its
+  indexer reads a NaN score at the top-k form's floor before the bisection selection, which otherwise picked the wrong
+  entries of a long row holding one, or none.
+- Prompt logprobs on a model other than the plain decoder, or beside a token mask or penalties, are refused when the
+  request is added (a 400) instead of failing in the prefill.
+- Qwen3.8-27B's head_dim-256 attention routes are taken only by a bf16 model: a float32 run with their variables set
+  handed a float32 cache to bf16-only kernels.
 - Qwen3.8-27B: the vocabulary head's logits were bf16, which rounded near-tied logits into exact ties; greedy agreement
   with an fp32 reference over 512 tokens (64 layers, 8 in flight) went from 0.926 to 0.998 with an fp32 head.
 
