@@ -61,23 +61,47 @@ def test_finite_rows_are_routed_as_transformers_does(G, topk_group):
 def test_a_nan_or_infinite_row_gets_expert_ids_in_range(G, topk_group, monkeypatch):
     """torch.topk on a CPU never returns an id out of range, so the device's behaviour is stood in for: over a row with
     NaN or -inf it returns 2**31 - 1, as the trn2 top-k returned 0xFFFFFFFF-like ids. The router must not pass such a
-    row to the top-k, and clamps what comes back."""
+    row to a top-k over expert scores (both call forms are watched), and clamps what comes back. The one top-k that can
+    meet -inf is the group top-k (G > 1): a padded row's group sum overflows (docs/KNOWN_ISSUES.md); its ids are
+    clamped."""
     cfg, layer = _cfg(G=G, topk_group=topk_group), _layer()
     x = torch.randn(4, 32, generator=torch.Generator().manual_seed(2))
     x[1] = float("nan")  # a padded row: every score NaN
     x[2, 0] = float("inf")  # one input inf: some scores +-inf or NaN after the sigmoid
     rid, _ = _reference(cfg, layer, x)
-    real = torch.topk
+    real, seen = torch.topk, []
 
     def device_topk(t, k, dim=-1, largest=True, sorted=True):  # noqa: A002  torch.topk's own argument names
         v, i = real(t, k, dim=dim, largest=largest, sorted=sorted)
         bad = (t != t) | (t == float("-inf"))
+        seen.append(bool(bad.any()))
         return v, torch.where(bad.any(dim=dim, keepdim=True), torch.full_like(i, 2**31 - 1), i)
 
     monkeypatch.setattr(torch, "topk", device_topk)
+    monkeypatch.setattr(torch.Tensor, "topk", device_topk)
     ids, _ = glm_moe_dsa.route(cfg, layer, x)
+    # the calls in order: G > 1, each group's two best, the group top-k, the expert top-k; G == 1, the expert top-k
+    assert len(seen) == (3 if G > 1 else 1)
+    assert not any(b for j, b in enumerate(seen) if not (G > 1 and j == 1)), seen
     assert ids.min() >= 0 and ids.max() < cfg.num_experts
     assert set(ids[0].tolist()) == set(rid[0].tolist()) and set(ids[3].tolist()) == set(rid[3].tolist())
+
+
+@pytest.mark.parametrize(("G", "topk_group"), [(1, 1), (4, 2)])
+def test_the_router_clamps_whatever_ids_the_top_k_returns(G, topk_group, monkeypatch):
+    """Every top-k answering ids out of range, on finite rows: the router's ids still index the experts."""
+    cfg, layer = _cfg(G=G, topk_group=topk_group), _layer()
+    x = torch.randn(3, 32, generator=torch.Generator().manual_seed(4))
+    real = torch.topk
+
+    def wild_topk(t, k, dim=-1, largest=True, sorted=True):  # noqa: A002  torch.topk's own argument names
+        v, i = real(t, k, dim=dim, largest=largest, sorted=sorted)
+        return v, torch.full_like(i, 2**31 - 1)
+
+    monkeypatch.setattr(torch, "topk", wild_topk)
+    monkeypatch.setattr(torch.Tensor, "topk", wild_topk)
+    ids, _ = glm_moe_dsa.route(cfg, layer, x)
+    assert ids.min() >= 0 and ids.max() < cfg.num_experts
 
 
 @pytest.mark.parametrize(("G", "topk_group"), [(1, 1), (4, 2)])

@@ -97,6 +97,15 @@ def test_load_lays_out_head_t_only_with_the_knob_and_off_the_cpu(monkeypatch, tm
         monkeypatch.setattr(plain, "FP32_HEAD", knob)
         m = load_model(str(tmp_path), cfg, torch.float32, torch.device("cpu"), 256)
         assert getattr(m, "head_t", None) is None  # the CPU keeps today's head either way
+    # off the CPU (the meta device stands in for a NeuronCore): head_t only with the knob, the head transposed
+    for knob in (False, True):
+        monkeypatch.setattr(plain, "FP32_HEAD", knob)
+        m = load_model(str(tmp_path), cfg, torch.bfloat16, torch.device("meta"), 256)
+        head_t = getattr(m, "head_t", None)
+        if not knob:
+            assert head_t is None
+            continue
+        assert head_t.shape == (cfg.hidden_size, m.vocab_rows) and head_t.dtype == torch.bfloat16
 
 
 @needs_nki
