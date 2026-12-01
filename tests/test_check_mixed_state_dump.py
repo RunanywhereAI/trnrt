@@ -121,8 +121,10 @@ def test_every_rank_dumps_its_own_heads_paired_by_request(cm, tiny, tmp_path, ca
     assert "rec 0.000e+00," not in out and "req0001 (request 1): rec 1." in out
     with open(os.path.join(b, "index.json")) as f:
         other = json.load(f)
-    other["requests"]["req0002"]["prompt_len"] += 1  # a run of other prompts: its dumps must not pair with these
-    with open(os.path.join(b, "index.json"), "w") as f:
-        json.dump(other, f)
-    assert cm.compare_state(a, b) == 2
-    assert "req0002" in capsys.readouterr().out
+    for key, value in (("prompt_len", 1), ("prompt_sha256", "0" * 16)):  # other prompts, of another length or not
+        bad = json.loads(json.dumps(other))
+        bad["requests"]["req0002"][key] = bad["requests"]["req0002"][key] + value if key == "prompt_len" else value
+        with open(os.path.join(b, "index.json"), "w") as f:
+            json.dump(bad, f)
+        assert cm.compare_state(a, b) == 2
+        assert "req0002" in capsys.readouterr().out

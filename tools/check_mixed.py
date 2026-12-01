@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import sys
@@ -134,6 +135,7 @@ class StateDump:
             "index": idx,
             "row": row,
             "prompt_len": r.num_prompt,
+            "prompt_sha256": hashlib.sha256(json.dumps(list(r.prompt_ids)).encode()).hexdigest()[:16],
             "output_len": len(r.output_ids),
             "turn": turn,
         }
@@ -161,7 +163,7 @@ def compare_state(a_dir: str, b_dir: str) -> int:
     if not tags:
         print("no request in both dumps")
         return 2
-    keys = ("index", "prompt_len", "output_len", "turn")  # not "row": each run puts a request in its own pool row
+    keys = ("index", "prompt_len", "prompt_sha256", "output_len", "turn")  # not "row": each run picks its pool row
     odd = [t for t in tags if any(ia["requests"][t].get(k) != ib["requests"][t].get(k) for k in keys)]
     if odd:
         print(f"{odd[0]}: {ia['requests'][odd[0]]} vs {ib['requests'][odd[0]]}: the dumps do not pair")
@@ -574,6 +576,8 @@ def main() -> None:
         dump = StateDump(os.environ["TRNRT_DUMP_STATE"], int(os.environ.get("TRNRT_DUMP_STATE_MAX", "16")))
         dump.install()  # before the engine spawns its ranks
     eng = LLMEngine(engine_config(sys.argv[1:], args.core_base))
+    if eng.tokenizer is None:  # prompt_sets builds every mode's prompts from text
+        raise SystemExit("check_mixed needs the model's tokenizer: its prompts are text (--lengths, --text-file)")
     if dump is not None and eng.runner.state is None:
         raise SystemExit("TRNRT_DUMP_STATE: this model has no recurrent-state pool")
     text = None
