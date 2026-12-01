@@ -394,7 +394,8 @@ flight): **97.42%** (± 0.44; flexible extract 97.42%). InferenceX reports 97.04
 churn documents of the same length. The revisit read none of its prompt from the prefix cache (the churn had evicted
 it), so it recomputed the document; a restore from the host tier was not exercised.
 
-AgentX on the same serve ([AGENTX.md](AGENTX.md)): agentx-harness 1.0.12 on a separate client, the public trace set,
+AgentX on the same serve ([AGENTX.md](AGENTX.md)): agentx-harness 1.0.12 on a separate client (a c7i.48xlarge, the
+harness pinned to 48 logical CPUs, 24 cores), the public trace set,
 scored with InferenceX's definitions per 16 chips (the whole box). The points ran in the order 32, 16, 8 users, every
 engine's prompt cache flushed before each. `--max-context-length 262144` is the model's own context; the harness handles
 the trace's longer requests itself.
@@ -433,7 +434,8 @@ The logprobs pass. Agreement does not: four layers of GLM-5.3 give a near-unifor
 of 0.005-0.05 nat where runs part), and the CPU alone, differing only in its KV dtype, agrees 0.594, so at this depth the
 statistic does not separate the device from rounding. The whole model runs: 16 requests at once, every logprob finite,
 coherent text. HBM of the fullest NeuronCore: 20.65 GiB of 24 (18.11 tensors, 0.89 DMA rings, 0.75 shared scratchpad,
-0.61 code). Decode step, device time: 84.8 ms at 1 row (p10 84.0, p90 85.3), 366.2 ms at 16 rows (p10 351.2, p90 400.8).
+0.61 code, 0.14 constants, 0.10 collectives, 0.05 runtime). Decode step, device time: 84.8 ms at 1 row (p10 84.0, p90
+85.3), 366.2 ms at 16 rows (p10 351.2, p90 400.8).
 GSM8K is pending: at 4,096 tokens a thinking-mode answer is cut short, and a full run at that step time would take about
 12 hours.
 
@@ -445,7 +447,7 @@ roundings. The first 4 layers, 4 prompts of 128-2,048 tokens, 32 new tokens:
 | Against the CPU in fp32 | Mean \|dlogprob\| (decode / prefill) | p99 | Agreement |
 |---|---|---|---|
 | the device (bf16) | 0.031 / 0.004 | 0.44 | 0.766 |
-| control, no device: the CPU in bf16 | 0.067 | 0.51 | 0.594 |
+| control, no device: the CPU in bf16 | 0.067 (decode) | 0.51 | 0.594 |
 
 The logprobs pass. The device's outliers (up to 0.51 nat at early decode steps) are bf16 arithmetic: the CPU in bf16 has
 larger ones, so agreement below the bar is not the device. HBM of the fullest NeuronCore: 6.55 GiB at 4 layers. The whole
