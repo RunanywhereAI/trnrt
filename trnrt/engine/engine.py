@@ -511,15 +511,20 @@ class LLMEngine:
         return req
 
     def _check_prompt_logprobs(self, params: SamplingParams) -> None:
-        """Refuse prompt logprobs the prefill would refuse mid-step (ValueError, a 400): only the plain decoder's models
-        score them (models/plain.py PlainDecoder.post_prefill; GLM-5.3-Flash's decoder raises NotImplementedError), and
-        never beside a token mask or penalties (ModelRunner.prefill)."""
+        """Refuse prompt logprobs the prefill would refuse or get wrong mid-step (ValueError, a 400): 0 to
+        NUM_TOP_LOGPROBS alternatives; only the plain decoder's models score them (models/plp.py; GLM-5.3-Flash's
+        decoder raises NotImplementedError), and not DeepSeek-V4.1-Flash, whose fp32 vocabulary shards models/plp.py does
+        not read; never beside a token mask or penalties (ModelRunner.prefill)."""
+        from ..models.dsv41_engine import DeepseekV41ForCausalLM
         from ..models.plain import PlainDecoder
 
+        n = params.prompt_logprobs
+        if n is None or not 0 <= n <= NUM_TOP_LOGPROBS:
+            raise ValueError(f"prompt_logprobs must be 0 to {NUM_TOP_LOGPROBS}, not {n}")
         model = getattr(self, "model", None)
-        if not isinstance(model, PlainDecoder):
+        if not isinstance(model, PlainDecoder) or isinstance(model, DeepseekV41ForCausalLM):
             raise ValueError(
-                f"prompt logprobs are scored only by the plain decoder's models, not by {type(model).__name__}; "
+                f"prompt logprobs are scored only by Qwen3.8-27B's and GLM-5.3's models, not by {type(model).__name__}; "
                 "send the request without them"
             )
         if params.needs_mask or params.has_penalties:
