@@ -495,6 +495,8 @@ class LLMEngine:
         why = unsupported(params, self.cfg.structured_outputs, self.cfg.penalties)
         if why:  # before anything is built or queued: the request never reaches a step
             raise ValueError(f"{why} is not supported; send the request without it")
+        if params.prompt_logprobs is not None:
+            self._check_prompt_logprobs(params)
         self.scheduling.check_priority(priority)
         req = Request(rid or f"req-{next(self._ids)}", list(prompt_ids), params, session_id=session_id)
         req.priority = priority
@@ -507,6 +509,29 @@ class LLMEngine:
         if displaced is not None:
             self.runner.forget(displaced)
         return req
+
+    def _check_prompt_logprobs(self, params: SamplingParams) -> None:
+        """Refuse prompt logprobs the prefill would refuse or get wrong mid-step (ValueError, a 400): 0 to
+        NUM_TOP_LOGPROBS alternatives; only the plain decoder's models score them (models/plp.py; GLM-5.3-Flash's
+        decoder raises NotImplementedError), and not DeepSeek-V4.1-Flash, whose fp32 vocabulary shards models/plp.py does
+        not read; never beside a token mask or penalties (ModelRunner.prefill)."""
+        from ..models.dsv41_engine import DeepseekV41ForCausalLM
+        from ..models.plain import PlainDecoder
+
+        n = params.prompt_logprobs
+        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= NUM_TOP_LOGPROBS:
+            raise ValueError(f"prompt_logprobs must be 0 to {NUM_TOP_LOGPROBS}, not {n}")
+        model = getattr(self, "model", None)
+        if not isinstance(model, PlainDecoder) or isinstance(model, DeepseekV41ForCausalLM):
+            raise ValueError(
+                f"prompt logprobs are scored only by Qwen3.8-27B's and GLM-5.3's models, not by {type(model).__name__}; "
+                "send the request without them"
+            )
+        if params.needs_mask or params.has_penalties:
+            raise ValueError(
+                "prompt logprobs beside a token mask (guided decoding, a thinking budget, min_tokens) or penalties are "
+                "not supported; send the request without one of them"
+            )
 
     def flush_cache(self) -> None:
         """Drop every cached prefix (device pages and the host cache)."""
@@ -619,6 +644,10 @@ class LLMEngine:
         Step N+1 is scheduled and launched before step N's tokens are read, so host scheduling hides behind device
         time; its inputs come from the on-device token board. A step that must preempt (the scheduler raises NeedSync)
         reads the step in flight back first and schedules again on the next call.
+
+        A model whose calls carry host-computed ids (ModelRunner.host_ids: DeepSeek-V4.1-Flash's Engram rows, hashed from
+        every input token) is stepped without overlap: each step is read back before the next is scheduled, so every
+        input token is on the host when its ids are computed. Every other model overlaps as above.
         """
         t = time.perf_counter()
         self.last_step = StepStats()
@@ -642,6 +671,8 @@ class LLMEngine:
                 finished = self._drain()  # read step N while the device runs step N+1
                 self._inflight = (plan, launches)
                 self.scheduler.in_flight = True
+                if getattr(self.runner, "host_ids", None) is not None:
+                    finished += self._drain()  # no overlap: read back before the next step is scheduled
         self.last_step.seconds = time.perf_counter() - t
         return flipped + finished
 
@@ -787,12 +818,28 @@ class LLMEngine:
                 host_out = out.cpu()
             self.runner.launch_bound.done_through(out)  # this call and every launch before it are done
             tokens, lps, top_ids, top_lps = unpack(host_out, len(chunk))
+            if kind == "prefill" and host_out.shape[0] > 1:  # scored rows (prompt logprobs) follow the sampled one
+                self._prompt_logprobs(chunk[0], host_out[1:])
             for i, s in enumerate(chunk):
                 results[id(s)] = tokens[i]
                 n = s.req.params.logprobs
                 if s.sample and n is not None and s.req.status is Status.RUNNING:
                     s.req.logprobs.append((lps[i], top_ids[i][:n], top_lps[i][:n]))
         return [results[id(s)] for s in plan.seqs()]
+
+    @staticmethod
+    def _prompt_logprobs(s, rows) -> None:
+        """A scored prefill chunk's rows (ModelRunner.prefill with plp_targets): row i scores the token after position
+        s.start + i, kept for the positions the request still wants (Request.prompt_logprob_rows)."""
+        req = s.req
+        span = req.prompt_logprob_rows
+        if span is None:
+            return
+        ranks, lps, top_ids, top_lps = unpack(rows, s.num_tokens)
+        n = req.params.prompt_logprobs
+        for i, q in enumerate(range(s.start, s.end)):
+            if span[0] <= q < span[1]:
+                req.prompt_logprobs[q + 1] = (lps[i], int(ranks[i]), top_ids[i][:n], top_lps[i][:n])
 
     def _spec_after_prefill(self, s, hkey: str) -> None:
         """ModelRunner.spec_after_prefill, with the pages of a final chunk's later draft passes (k > 1: MTP KV up to

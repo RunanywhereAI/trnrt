@@ -101,7 +101,11 @@ def init_layer(layer, cfg, spec, i: int, nh: int, p, lin) -> None:
     dn, dr, dv, r, ql = m.qk_nope_head_dim, m.qk_rope_head_dim, m.v_head_dim, m.kv_lora_rank, m.q_lora_rank
     a = f"model.layers.{i}.self_attn."
     layer.nh, layer.nkv = nh, 1
-    lin("w_a", ql + r + dr, H, a + "q_a_proj")  # q_a_proj and kv_a_proj_with_mqa read the same input: one matmul
+    # The replicated projections (every rank holds them whole) are stored in the model dtype, dequantized once at load:
+    # dequantized in the graph at every call, w_a's FP8 block dequant was most of a decode step's spills on trn2 (7,468
+    # of 8,643 spill instructions; the bf16 copy took a batch-1 step from 158 to 90 ms on GLM-5.3 at tp 64). That costs
+    # 1.26 GiB a rank for w_a and ~0.19 GiB for the indexer's over FP8; the head-split weights stay FP8.
+    lin("w_a", ql + r + dr, H, a + "q_a_proj", dense=True)  # q_a_proj and kv_a_proj_with_mqa read the same input
     layer.q_a_norm = p(ql)
     lin("q_b", nh * (dn + dr), ql, a + "q_b_proj")
     layer.kv_a_norm = p(r)
@@ -110,8 +114,11 @@ def init_layer(layer, cfg, spec, i: int, nh: int, p, lin) -> None:
     lin("o", H, nh * dv, a + "o_proj")
     d = m.indexer
     if d is not None and d.full:
-        lin("idx_wq", d.n_heads * d.head_dim, ql, a + "indexer.wq_b")
-        lin("idx_wk", d.head_dim, H, a + "indexer.wk")
+        # the indexer's query weight in two: every head's rope rows (in rope_order), then every head's other rows, so
+        # the two query parts come from two matmuls and are never concatenated across the head axis (load_layer)
+        lin("idx_wq_r", d.n_heads * dr, ql, a + "indexer.wq_b", dense=True)
+        lin("idx_wq_n", d.n_heads * (d.head_dim - dr), ql, a + "indexer.wq_b", dense=True)
+        lin("idx_wk", d.head_dim, H, a + "indexer.wk", dense=True)
         layer.idx_knorm_w, layer.idx_knorm_b = p(d.head_dim), p(d.head_dim)
         # weights_proj stays fp32 in transformers (GlmMoeDsaPreTrainedModel._keep_in_fp32_modules)
         layer.idx_wproj = p(d.n_heads, H, dtype=torch.float32)
@@ -128,12 +135,14 @@ def load_layer(layer, ck, pre: str, cfg, rank: int, dtype, assign, concat, put) 
     blk = cfg.quant_block
     nh, dn, dr, dv, r = layer.nh, m.qk_nope_head_dim, m.qk_rope_head_dim, m.v_head_dim, m.kv_lora_rank
     parts = [ck.linear(a + "q_a_proj", block=blk), ck.linear(a + "kv_a_proj_with_mqa", block=blk)]
-    assign(layer.w_a, layer.w_a_scale, *concat(parts))
+    w, s = concat(parts)
+    ql = m.q_lora_rank
+    assign(layer.w_a, layer.w_a_scale, *permute_rope_rows(w, s, w.shape[0], ql + r, dr))  # the rope key, kv_a's last rows
     put(layer.q_a_norm, a + "q_a_layernorm.weight")
     put(layer.kv_a_norm, a + "kv_a_layernorm.weight")
     qd = dn + dr
     w, s = ck.linear(a + "q_b_proj", slice(rank * nh * qd, (rank + 1) * nh * qd), block=blk)
-    assign(layer.q_b, layer.q_b_scale, w, s)
+    assign(layer.q_b, layer.q_b_scale, *permute_rope_rows(w, s, qd, dn, dr))  # each head's rope rows, after its nope rows
     kd = dn + dv
     w, s = ck.linear(a + "kv_b_proj", slice(rank * nh * kd, (rank + 1) * nh * kd), block=blk)
     w3 = w.view(nh, kd, -1)
@@ -147,12 +156,20 @@ def load_layer(layer, ck, pre: str, cfg, rank: int, dtype, assign, concat, put) 
     d = m.indexer
     if d is None or not d.full:
         return
-    w, s = ck.linear(a + "indexer.wq_b", block=blk)
-    assign(layer.idx_wq, layer.idx_wq_scale, w, s)
-    w, s = ck.linear(a + "indexer.wk", block=blk)
+    Di = d.head_dim
+    w, s = permute_rope_rows(*ck.linear(a + "indexer.wq_b", block=blk), Di, 0, dr)
+    rope = (torch.arange(d.n_heads).unsqueeze(1) * Di + torch.arange(dr)).reshape(-1)  # every head's first dr rows
+    rest = (torch.arange(d.n_heads).unsqueeze(1) * Di + torch.arange(dr, Di)).reshape(-1)
+    assign(layer.idx_wq_r, layer.idx_wq_r_scale, w[rope], s[rope] if s is not None else None)
+    assign(layer.idx_wq_n, layer.idx_wq_n_scale, w[rest], s[rest] if s is not None else None)
+    w, s = permute_rope_rows(*ck.linear(a + "indexer.wk", block=blk), Di, 0, dr)
     assign(layer.idx_wk, layer.idx_wk_scale, w, s)
-    layer.idx_knorm_w.data.copy_(ck.get(a + "indexer.k_norm.weight").to(dtype))
-    layer.idx_knorm_b.data.copy_(ck.get(a + "indexer.k_norm.bias").to(dtype))
+    # the key's LayerNorm is over the head dim: its weight and bias follow the rows' order (its mean and variance do not
+    # depend on the order)
+    knw, _ = permute_rope_rows(ck.get(a + "indexer.k_norm.weight").unsqueeze(1), None, Di, 0, dr)
+    knb, _ = permute_rope_rows(ck.get(a + "indexer.k_norm.bias").unsqueeze(1), None, Di, 0, dr)
+    layer.idx_knorm_w.data.copy_(knw.squeeze(1).to(dtype))
+    layer.idx_knorm_b.data.copy_(knb.squeeze(1).to(dtype))
     layer.idx_wproj.data.copy_(ck.get(a + "indexer.weights_proj.weight").float())
 
 
@@ -165,6 +182,31 @@ def rope_tables(positions: torch.Tensor, dim: int, theta: float, dtype: torch.dt
     inv = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float, device=positions.device) / dim))
     ang = positions.float().unsqueeze(-1) * inv
     return ang.cos().to(dtype), ang.sin().to(dtype)
+
+
+def rope_order(dr: int) -> torch.Tensor:
+    """A rope block's rows in the order rope_halves reads them: the first member of every rotary pair (x[2j]), then the
+    second (x[2j + 1])."""
+    return torch.cat([torch.arange(0, dr, 2), torch.arange(1, dr, 2)])
+
+
+def permute_rope_rows(w: torch.Tensor, s: torch.Tensor | None, period: int, first: int, dr: int):
+    """w [N, K] (and its per-row scales s [N, blocks], or None) with rows [first, first + dr) of every `period` rows in
+    rope_order: the weight then produces each rope block evens first, which rope_halves rotates with contiguous halves.
+    Rows move with their own scales, so an FP8 weight stays exact."""
+    idx = torch.arange(w.shape[0])
+    for base in range(0, w.shape[0], period):
+        idx[base + first : base + first + dr] = base + first + rope_order(dr)
+    return w[idx], (s[idx] if s is not None else None)
+
+
+def rope_halves(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """rope_interleaved of a rope block whose weight rows were stored in rope_order (permute_rope_rows): the same values,
+    with the pair members read as the two contiguous halves of x instead of stride-2 slices. On trn2 a stride-2 slice of
+    the indexer query's head axis failed to compile (NCC_INLA001: a pattern over 64 partitions from partition 32)."""
+    h = x.shape[-1] // 2
+    x1, x2 = x[..., :h], x[..., h:]
+    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
 
 
 def rope_interleaved(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -186,32 +228,66 @@ def project(model, layer, x, cos, sin):
     kv = a[:, ql:]
     q = F.linear(q_resid, model._w(layer, "q_b")).view(T, layer.nh, dn + dr)
     c = rms_norm(kv[:, :r], layer.kv_a_norm, LATENT_NORM_EPS)
-    q_pe = rope_interleaved(q[..., dn:], cos.unsqueeze(1), sin.unsqueeze(1))
-    k_pe = rope_interleaved(kv[:, r:], cos, sin)
+    q_pe = rope_halves(q[..., dn:], cos.unsqueeze(1), sin.unsqueeze(1))  # rope rows in rope_order (load_layer)
+    k_pe = rope_halves(kv[:, r:], cos, sin)
     return q[..., :dn], q_pe, c, k_pe, q_resid
 
 
 def indexer_inputs(model, layer, x, q_resid, cos, sin):
-    """The lightning indexer's query [T, Hi, Di], key [T, Di] (rope dims first, as transformers lays it out) and head
-    weights [T, Hi] in fp32 (GlmMoeDsaIndexer.forward before scoring)."""
+    """The lightning indexer's query as two parts, its rotated rope dims [T, Hi, dr] and its other dims [T, Hi, Di - dr],
+    its key [T, Di] (rope dims first, as transformers lays it out, in rope_order) and its head weights [T, Hi] in fp32
+    (GlmMoeDsaIndexer.forward before scoring)."""
     d = layer.spec.mla.indexer
     dr = layer.spec.mla.qk_rope_head_dim
     T = x.shape[0]
-    q = F.linear(q_resid, model._w(layer, "idx_wq")).view(T, d.n_heads, d.head_dim)
+    q_r = F.linear(q_resid, model._w(layer, "idx_wq_r")).view(T, d.n_heads, dr)
+    q_n = F.linear(q_resid, model._w(layer, "idx_wq_n")).view(T, d.n_heads, d.head_dim - dr)
+    q = (rope_halves(q_r, cos.unsqueeze(1), sin.unsqueeze(1)), q_n)  # never concatenated (index_scores)
     k = F.linear(x, model._w(layer, "idx_wk"))
     k = F.layer_norm(k, (d.head_dim,), layer.idx_knorm_w, layer.idx_knorm_b, INDEXER_NORM_EPS)
-    q = torch.cat([rope_interleaved(q[..., :dr], cos.unsqueeze(1), sin.unsqueeze(1)), q[..., dr:]], dim=-1)
-    k = torch.cat([rope_interleaved(k[..., :dr], cos, sin), k[..., dr:]], dim=-1)
+    k = torch.cat([rope_halves(k[..., :dr], cos, sin), k[..., dr:]], dim=-1)  # one head: no head axis to slice
     w = F.linear(x.to(layer.idx_wproj.dtype), layer.idx_wproj).float() * d.n_heads**-0.5
     return q, k, w
 
 
 def index_scores(d: IndexerSpec, q, w, kI, vis) -> torch.Tensor:
-    """Index scores [B, Q, L] of L cached keys: q [B, Q, Hi, Di], w [B, Q, Hi] fp32, kI [B, L, Di], vis [B, Q, L] the
-    additive visibility (0 or about -1e30, so an invisible key is picked only when fewer than index_topk are visible,
-    as torch.topk(min(index_topk, L)) of transformers would)."""
-    s = torch.einsum("bqhd,bld->bqhl", q.float(), kI.float()) * d.head_dim**-0.5
+    """Index scores [B, Q, L] of L cached keys: q the query's rope and other parts ([B, Q, Hi, dr], [B, Q, Hi, Di - dr]),
+    w [B, Q, Hi] fp32, kI [B, L, Di], vis [B, Q, L] the additive visibility (0 or about -1e30, so an invisible key is
+    picked only when fewer than index_topk are visible, as torch.topk(min(index_topk, L)) of transformers would). The
+    score is the sum of the two parts' dot products, the query's parts never concatenated."""
+    q_r, q_n = q
+    dr = q_r.shape[-1]
+    s = torch.einsum("bqhd,bld->bqhl", q_r.float(), kI[..., :dr].float())
+    s = (s + torch.einsum("bqhd,bld->bqhl", q_n.float(), kI[..., dr:].float())) * d.head_dim**-0.5
     return torch.einsum("bqh,bqhl->bql", w, torch.relu(s)) + vis
+
+
+def select(index: torch.Tensor, keep: int, kernel: bool) -> torch.Tensor:
+    """The indexer's selection, boolean [B, Q, L]: the `keep` best-scored keys of each row (index already carries the
+    additive visibility). On a NeuronCore (kernel) it is GLM-5.3-Flash's exact NKI selection (kernels/dsa_topk.py, kp 1,
+    no tail) wherever that kernel holds the row; elsewhere, and on the CPU, the counting mask of models/topk.py. Both
+    take the same set of visible keys under the same tie rule (lowest index among ties). The kernel never selects an
+    invisible key, while topk_mask fills a row with fewer than `keep` visible keys up to `keep` with invisible ones;
+    the visibility masks those in attention, and IndexShare's published indices pad such a row with position 0, which
+    every row sees and has selected already, so the attended set is the same either way. Why the kernel on the device:
+    the mask's 48-round bisection is a long chain of compares that neuronx-cc (2.27) compiles slowly (a 4-layer GLM-5.3
+    decode graph with three of them sat in its Simplifier for over 15 minutes at -O1, where one layer's took 127 s), and
+    the bisection's square roots made it inexact on the device for scores spanning many binades (trn1, 2026-10). So a
+    shape the kernel does not hold is refused on the device (when its graph is traced: at capture, or at warmup), not
+    run through the bisection."""
+    if not kernel:
+        return _topk.topk_mask(index, keep)
+    from ..kernels import dsa_topk
+
+    B, Q, L = index.shape
+    if not dsa_topk.supported(B * Q, L):
+        raise NotImplementedError(
+            f"GLM-5.3's indexer selection over {L} keys for {B * Q} query rows has no device kernel: kernels/dsa_topk.py "
+            f"holds a row in at most {dsa_topk.MAX_W} scores per partition (rows x pieces <= 128). Serve smaller page "
+            "buckets or decode buckets (the glm53 build's are within it)"
+        )
+    add = dsa_topk.select(index, keep)  # 0 where selected, NEG_INF where not
+    return add >= add.new_zeros(())  # a tensor constant: a float literal can lower through f64 (NCC_ESPP004)
 
 
 def attention(model, layer, x, positions, slot_mapping, table, bias):
@@ -238,8 +314,10 @@ def attention(model, layer, x, positions, slot_mapping, table, bias):
     vis = bias.reshape(B, Q, L)
     if L > d.topk:  # static per call shape: at most index_topk keys means every visible key is selected
         if full:
-            index = index_scores(d, qI.view(B, Q, d.n_heads, -1), wI.view(B, Q, d.n_heads), vc[..., dr:], vis)
-            sel = _topk.topk_mask(index, d.topk)
+            q_r, q_n = qI
+            qI4 = (q_r.view(B, Q, d.n_heads, -1), q_n.view(B, Q, d.n_heads, -1))
+            index = index_scores(d, qI4, wI.view(B, Q, d.n_heads), vc[..., dr:], vis)
+            sel = select(index, d.topk, kernel=x.device.type != "cpu")
             if layer.publish:
                 layer.dsa_topk[:T] = _topk.mask_indices(sel, d.topk).reshape(T, d.topk).to(torch.int32)
         else:

@@ -67,9 +67,21 @@ def plain_rev() -> int:
 
 
 def test_every_build_needs_the_hardware_dge_knob():
-    assert BUILDS == ["balanced", "latency", "throughput"]
+    assert BUILDS == ["balanced", "dsv41", "glm53", "latency", "qwen38", "throughput"]
     assert set(cli.PRESET_ENV) == set(BUILDS)
-    assert all(cli.PRESET_ENV[p] == {"TRNRT_DMA_HW": "1"} for p in BUILDS)
+    assert all(cli.PRESET_ENV[p]["TRNRT_DMA_HW"] == "1" for p in BUILDS)
+    # GLM-5.3's experts expert-parallel, a model-import switch (models/glm_moe_dsa.py MOE_EP); the family builds' fp32
+    # head and vocabulary-parallel sampler; Qwen3.8-27B's device kernels; DeepSeek-V4.1-Flash without the released
+    # activation roundings (read when a rank builds the model); GLM-5.3-Flash's builds have none of them
+    head = {"TRNRT_FP32_HEAD", "TRNRT_VP_SAMPLER"}
+    qwen = {"TRNRT_QWEN_GDN_DECODE_KERNEL", "TRNRT_QWEN_ATTN256_PREFILL", "TRNRT_QWEN_ATTN256_DECODE"}
+    assert {
+        p: set(cli.PRESET_ENV[p]) - {"TRNRT_DMA_HW"} for p in BUILDS if set(cli.PRESET_ENV[p]) != {"TRNRT_DMA_HW"}
+    } == {"glm53": {"TRNRT_GLM_MOE_EP"} | head, "qwen38": head | qwen, "dsv41": {"TRNRT_DSV41_QUANTIZE"}}
+    assert cli.PRESET_ENV["dsv41"]["TRNRT_DSV41_QUANTIZE"] == "0"
+    assert all(
+        cli.PRESET_ENV[p][k] == "1" for p in ("glm53", "qwen38") for k in set(cli.PRESET_ENV[p]) - {"TRNRT_DMA_HW"}
+    )
 
 
 @pytest.mark.parametrize(

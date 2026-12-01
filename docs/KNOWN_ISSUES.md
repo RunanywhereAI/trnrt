@@ -3,10 +3,17 @@
 ## Verification status
 
 Checked on one trn2.48xlarge on 24-25 Nov 2026, on release 0.2.0's code plus the serve fixes and `benchmarks/` added
-after it. Release 0.3.0 then added the experimental model families: new modules under `trnrt/models/` and
-`trnrt/kernels/`, and a dispatch in `trnrt/models/config.py` and `trnrt/models/loader.py` that GLM-5.3-Flash does not
-take. These checks have not been run again on 0.3.0's commit; `tools/graph_equiv.py` against 0.2.0's capture is owed
-for it:
+after it. Release 0.3.0 then added the other model families: new modules under `trnrt/models/` and `trnrt/kernels/`, and
+a dispatch in `trnrt/models/config.py` and `trnrt/models/loader.py` that GLM-5.3-Flash does not take. They first ran on
+Trainium2 on 30 Nov - 1 Dec 2026 ([RESULTS.md](RESULTS.md#the-model-families-on-trainium2)), on the code of pull request
+[#63](https://github.com/RunanywhereAI/trnrt/pull/63) before its review fixes, and on that code `tools/graph_equiv.py`
+found every graph of GLM-5.3-Flash's three builds equal to 0.2.0's capture
+([RESULTS.md](RESULTS.md#glm-53-flash-did-not-move)). The review fixes that followed are in 0.4.0 and have not run on a
+device: they change DeepSeek-V4.1-Flash's selection (its graphs move;
+[below](#found-in-review-of-the-model-families-not-yet-fixed)) and edit `trnrt/engine/sampler.py` and
+`trnrt/models/gqa.py` on the same lines. In 0.4.0 every `pip install` in CI and the image that downloads packages also
+reads a hash-locked file, at the same transformers and tokenizers versions (the installs of the local checkout download
+nothing). Neither that comparison nor the checks below have been run again on 0.3.0's or 0.4.0's commit:
 
 | Check | Result |
 |---|---|
@@ -25,6 +32,51 @@ in [RESULTS.md](RESULTS.md):
 | Graph equivalence (`tools/graph_equiv.py`), all 32 ranks, its default batch-12 configuration | EQUAL for all 157 graphs that build compiles |
 | Outputs on the device | Byte-identical to that build's on 384 of 384 requests |
 | The README's two-engine serve | Passed end to end |
+
+## Qwen3.8-27B: three decode graphs cannot all run in one engine
+
+On one trn2.48xlarge (the `qwen38` build: 8 engines of tensor parallelism 8, bf16; Neuron SDK 2.32: neuronx-cc 2.27,
+runtime 2.34), three of Qwen3.8-27B's whole-model decode graphs cannot all
+execute in one engine: the 2-row graphs of the 128- and 1,024-page rungs (32,768 and 262,144 tokens) and the 8-row graph
+of the 128-page rung. Whichever of the three executes last stalls on its first execution: every rank waits for its
+collectives ("missing collectives status", no MODEL_STOP within 31 s, Sequencer BAD_OPCODE) and the engine exits. Loading
+the graphs is not enough, they must execute; in any order, any two of them run clean, and every other combination tried
+ran clean (the 8-row graphs of the 512- and 1,024-page rungs, the 1-row graphs, the 4-row graphs). Turning off the
+head_dim-256 attention's early exit (`trnrt/kernels/gqa_decode256.py`) does not change it.
+
+So the `qwen38` build serves decode buckets 1 and 2 only, with at most 2 requests running per engine (`--max-running`):
+16 in flight on a box of 8 engines, the rest waiting. Each engine's warmup executes every graph it serves once, which is
+where a stall would show; the build's warmups and long-context checks ran clean.
+
+## Found in review of the model families, not yet fixed
+
+Most of these sit in code that is compiled into device graphs. Each fix waits until it can be shown, on a device host,
+to move no other graph, and the DeepSeek-V4.1-Flash one until it is checked on the device.
+
+- **DeepSeek-V4.1-Flash's indexer selection assumes normal floats.** In the sort-free selection
+  (`trnrt/models/dsv41_select.py`) a k-th largest score between 0 and the smallest normal fp32 can leave its search a
+  few floats wide after its 48 rounds. Indexer scores are sums of products through a ReLU, at normal magnitudes or
+  exactly 0. (Its NaN scores are now read at `topk_floor` first, as the top-k form reads them, and its interval split
+  keeps a collapsed interval's end, as `trnrt/models/topk.py`'s does; those changes to the `dsv41` build's graphs are
+  not yet checked on a device.)
+- **Prompt logprobs (`SamplingParams.prompt_logprobs`) are for the engine API only**; the HTTP API refuses the field,
+  and the engine refuses them for DeepSeek-V4.1-Flash, whose fp32 vocabulary shards `trnrt/models/plp.py` does not read.
+  Their prefill graphs are neither warmed nor captured: the first scored request compiles them, so a scoring run that
+  requires cache hits fails on it. The longest-prefix-match order counts cached pages such a request cannot reuse. On a
+  model without a vocabulary-parallel head, or at tensor parallelism 1, the target's rank is counted by
+  `sampler.score_rows`, a form not yet compiled on a device. The vocabulary-parallel scorer's last top-k reads raw
+  values: a NaN row there (none has been seen) could return an id past its row, which the sampler's own top-k guards
+  against.
+- **The vocabulary-parallel sampler (`TRNRT_VP_SAMPLER`)** asks each shard for its sampling candidates
+  (`EngineConfig.sampling_candidates`, 64), so it needs that many vocabulary rows a rank (every family's build has
+  thousands). Between exactly tied top logits it can pick another of them than the full-vocabulary sampler does; both
+  pick a maximum.
+- **`tools/check_mixed.py --compare-plp` files a position under a page rung by its context plus one**, so at a rung's
+  last position it names the next rung, and it counts the first output token, which both runs take from the prefill, as
+  a comparison. The pooled statistic and its bars are defined with both.
+- **GLM-5.3's router with more than one expert group.** A padded row's group score overflows to -inf before the group
+  top-k. The index is clamped, so nothing reads out of range, and GLM-5.3 has one group, so its build never takes this
+  step.
 
 ## Prompt processing: a small share of sparse-attention selections are inexact
 

@@ -437,6 +437,52 @@ def state_checkpoint_rows(ecfg: EngineConfig) -> int:
     return ecfg.state_checkpoints if ecfg.state_checkpoints is not None else 2 * ecfg.max_num_seqs
 
 
+def graph_rows(kind: str, args) -> int:
+    """The query rows of a graph call, as a model's extra_compiler_args takes them: decode B (input_ids [B]), verify B x Q
+    (input_ids [B, Q]), prefill C (the first argument: input_ids [C] of the prep graph, h [C, ...] of the layer runs and
+    the post graph), other the first tensor argument's leading size."""
+    t = next((a for a in args if isinstance(a, torch.Tensor)), None)
+    if t is None or t.dim() == 0:
+        return 1
+    return t.numel() if kind == "verify" else int(t.shape[0])
+
+
+def piece_kind(model):
+    """The kind of each graph _piecewise compiles: the decode call (forward_decode), the verify call (forward_extend), and
+    otherwise a prefill call's prep, layer runs or post."""
+    def kind(f) -> str:
+        if f == model.forward_decode:
+            return "decode"
+        if f == getattr(model, "forward_extend", None):
+            return "verify"
+        return "prefill"
+
+    return kind
+
+
+def model_compile(hook, compile_with, kind_of):
+    """compile_(f) for a model with extra neuronx-cc arguments per graph, hook = model.extra_compiler_args(kind, rows) ->
+    tuple of arguments, appended after the platform's and the model type's (neuronx_cc_args). kind is "prefill",
+    "decode", "verify" or "other" (kind_of(f)), rows the call's graph_rows. The compile options are fixed when a function
+    is compiled, so f is compiled on its first call, once per distinct argument tuple (compile_with(f, extra)), and
+    every later call with that tuple runs the same compiled function. A model whose hook returns () for a graph compiles
+    it exactly as before, so its compile keys do not move."""
+    def compile_(f):
+        kind = kind_of(f)
+        made: dict = {}
+
+        def call(*args, **kw):
+            extra = tuple(hook(kind, graph_rows(kind, args)))
+            fn = made.get(extra)
+            if fn is None:
+                fn = made[extra] = compile_with(f, list(extra))
+            return fn(*args, **kw)
+
+        return call
+
+    return compile_
+
+
 class ModelRunner:
     def __init__(self, model, mcfg: ModelConfig, ecfg: EngineConfig, num_pages: int, device: torch.device,
                  kv_heads: int | None = None, model_path: str | None = None):
@@ -493,6 +539,25 @@ class ModelRunner:
         self.spec_page_set = self.spec_page_buckets != tuple(sorted(self.page_buckets))
         self.prefill_page_buckets = ecfg.resolved_prefill_page_buckets()
         self.prefill_page_min_rows = ecfg.prefill_page_min_rows
+        # A prefill chunk's padding rows sit at position 0, unless the model asks for its chunk's first position
+        # (PAD_AT_CHUNK_START, a class attribute; GLM-5.3-Flash and the other families have none, so their host inputs
+        # are as before). At position 0, a padding row of a chunk that starts later can see no key in a model whose
+        # attention reads only a window behind the query (DeepSeek-V4.1-Flash): a fully masked row, which the device
+        # answered with NaN that reached the chunk's live rows: on trn2 every continued chunk with padding rows came back
+        # NaN. At the chunk's first position it sees what the chunk's first live row sees. Host only: no graph changes.
+        self.pad_at_chunk_start = bool(getattr(model, "PAD_AT_CHUNK_START", False))
+        # Per-token ids the host computes for every row of a call: a model's `host_ids` (DeepSeek-V4.1-Flash's Engram
+        # n-gram table rows, models/dsv41_engram.py EngramHostIds), whose hash needs exact 64-bit integer products, XOR
+        # and modulo that a device's integer arithmetic does not give. Every decode and prefill call then carries them as
+        # its graph's ngram_ids argument [rows, host_ids.width] int64, zeros for padding rows. They read every input
+        # token, the newest included, so the engine steps such a model without overlap (engine.py LLMEngine.step). None
+        # (GLM-5.3-Flash and the other families): no such argument, every call as before.
+        self.host_ids = getattr(model, "host_ids", None)
+        self._ngram_arg = ({n: list(inspect.signature(getattr(model, f)).parameters).index("ngram_ids")
+                            for n, f in (("decode", "forward_decode"), ("prefill", "forward_prefill"))}
+                           if self.host_ids is not None else {})
+        if self.host_ids is not None and ecfg.spec_method:
+            raise ValueError("host-computed ids need every input token on the host; a speculative step's are on the device")
         self.rc = rowclass_init(self, ecfg)  # the DSA selection's static row classes: the runner's side (file end)
         # A prefill chunk's MTP pass fills the draft layer's KV over the chunk: in one call of the chunk's bucket, or, with
         # mtp_fill_rows, in calls of at most that many rows over the same hidden states (spec_after_prefill). The pass's
@@ -547,9 +612,21 @@ class ModelRunner:
             if vargs:  # the whole-call verify graph's own compile function: no decode or prefill key moves
                 opts_v = dict(opts, options={"compiler_args": neuronx_cc_args(kv_dtype, fp8_weights) + vargs})
                 compile_verify = lambda f: torch.compile(f, **opts_v)  # noqa: E731
+            compile_pieces = None
+            hook = getattr(model, "extra_compiler_args", None)
+            if hook is not None:  # a model family's own arguments per graph (model_compile); GLM-5.3-Flash has none
+                cc = neuronx_cc_args(kv_dtype, fp8_weights)
+
+                def with_args(base):
+                    return lambda f, extra: torch.compile(f, **cc_opts(opts, model, base, extra))
+
+                compile_pieces = model_compile(hook, with_args(cc), piece_kind(model))
+                compile_ = model_compile(hook, with_args(cc), lambda f: "other")
+                if vargs:
+                    compile_verify = model_compile(hook, with_args(cc + vargs), lambda f: "verify")
         else:
             compile_ = lambda f: f  # noqa: E731
-            compile_verify = None
+            compile_verify = compile_pieces = None
         # Every compiled callable counts its launches against one bound (LaunchBound); outside torch.compile, so no
         # traced graph changes. Host and meta outputs are not counted.
         bound = self.launch_bound = LaunchBound()
@@ -564,7 +641,7 @@ class ModelRunner:
         def counted(c):
             return None if c is None else (lambda f: bound.counted(c(f)))
 
-        compile_, compile_verify = counted(compile_), counted(compile_verify)
+        compile_, compile_verify, compile_pieces = counted(compile_), counted(compile_verify), counted(compile_pieces)
         # Linear-attention layers: their recurrent state per running request (engine/state_pool.py),
         # passed to decode / prefill as a trailing state_slot argument.
         self.state = None
@@ -587,7 +664,7 @@ class ModelRunner:
             # At least 4 pairs: a 2-row copy of a 18.6 MB row measured 4.5 ms against 1.2 ms for 4 rows and 2.1 ms for
             # 8 (SDK 2.32, bf16), the same trap as the one-row write in linear_attn._write_rows.
             self.copy_buckets = _pow2_ladder(4, max(4, ecfg.max_num_seqs))
-        self._decode, self._prefill, self._extend = _piecewise(model, compile_, ecfg.piecewise_moe_group,
+        self._decode, self._prefill, self._extend = _piecewise(model, compile_pieces or compile_, ecfg.piecewise_moe_group,
                                                                ecfg.piecewise_prefill_moe_group, compile_verify)
         self._hidden: dict[str, torch.Tensor] = {}  # a call's final hidden states, kept on the device for the MTP pass
         self._hidden_c: dict[str, int] = {}  # a prefill call's hidden stash -> that call's row bucket C
@@ -739,6 +816,21 @@ class ModelRunner:
             rows = np.asarray(rows, np.int64)
         return args + [None] * (i - len(args)) + [rows]
 
+    def _with_ngram(self, name: str, args: list, spans, n: int) -> list:
+        """args plus the ngram_ids argument of a model with host ids (__init__): the rows of the (tokens, start, end) spans
+        in order from row 0, zeros for the padding rows after them; args unchanged without host ids."""
+        h = self.host_ids
+        if h is None:
+            return args
+        out = np.zeros((n, h.width), np.int64)
+        if spans:
+            rows = h.rows_many(spans)
+            out[: rows.shape[0]] = rows
+        i = self._ngram_arg[name]
+        if len(args) > i:
+            raise RuntimeError(f"{name}: {len(args)} arguments already, ngram_ids is argument {i}")
+        return args + [None] * (i - len(args)) + [out]
+
     def _dev(self, a, slot=None):
         """slot: (key, pool slot, argument position...) of a pooled call (engine/iopool.py): a host array goes to that
         slot's fixed device buffer instead of a new tensor."""
@@ -866,13 +958,14 @@ class ModelRunner:
                             *self._sampling([None] * B), BOARD, np.full(B, -1, np.int64),
                             np.full(B, self.scratch_slot, np.int64)]
                     base = args
-                    args = self._with_state("decode", args, [0] * B)  # the scratch row
+                    args = self._with_ngram("decode", self._with_state("decode", args, [0] * B), [], B)  # the scratch row
                     for _ in range(self._pool_warm_reps("decode") if plain and B in self.plain_buckets and P in self.page_buckets else 0):
                         self._exec("decode", ("decode", B, P), args)
                     # the host-input variants (--structured-outputs, --penalties): the plain decode's family only, since a
                     # request that needs them never speculates (engine.py _dyn_want_plain)
                     for tag in variants if plain and B in self.plain_buckets and P in self.page_buckets else ():
                         g = self._with_state("decode", base + host_inputs.dummy(tag, B, self.mcfg.vocab_size), [0] * B)
+                        g = self._with_ngram("decode", g, [], B)
                         for _ in range(self._pool_warm_reps("decode")):
                             self._exec("decode", ("decode", B, P, *tag), g)
                     if spec_q and B in self.spec_buckets and P in self.spec_page_buckets:
@@ -893,13 +986,13 @@ class ModelRunner:
                             self.pad_slots(C), np.zeros(1, np.int64), *self._sampling([None]), BOARD,
                             np.full(1, self.scratch_slot, np.int64)]
                     base = args
-                    args = self._with_state("prefill", args, self._prefill_state(0, C))
+                    args = self._with_ngram("prefill", self._with_state("prefill", args, self._prefill_state(0, C)), [], C)
                     self._exec("prefill", ("prefill", C, P), args)
                     if self._mtp is not None:
                         self._warm_after_prefill(C, P)
                     for tag in variants:  # only the post graph differs (one per C); every (C, P) key is warmed
-                        g = self._with_state("prefill", base + host_inputs.dummy(tag, 1, self.mcfg.vocab_size),
-                                             self._prefill_state(0, C))
+                        g = self._with_ngram("prefill", self._with_state("prefill", base + host_inputs.dummy(
+                            tag, 1, self.mcfg.vocab_size), self._prefill_state(0, C)), [], C)
                         self._exec("prefill", ("prefill", C, P, *tag), g)
             for n in self.copy_buckets if self.state is not None and self.state.num_ckpt_rows else ():
                 z = np.zeros(n, np.int64)
@@ -1064,6 +1157,7 @@ class ModelRunner:
             for b, s in enumerate(seqs):
                 srow[b] = self.state.row(s.req)
             args = self._with_state("decode", args, srow)
+        args = self._with_ngram("decode", args, [(s.req.token_ids, s.start, s.start + 1) for s in seqs], B)
         out = self._exec("decode", ("decode", B, P, *tag), args)
         v = out[:n]
         self.launch_bound.alias(v, out)  # the engine reads v back: it marks out's execution done (LaunchBound)
@@ -1083,6 +1177,8 @@ class ModelRunner:
         write = np.full(1, self.scratch_slot, np.int64)
         ids[:n] = r.token_ids[s.start : s.end]
         pos[:n] = np.arange(s.start, s.end)
+        if self.pad_at_chunk_start:
+            pos[n:] = s.start  # see __init__: the padding rows see the keys the chunk's first row sees
         np_pages = min(len(r.pages), P)
         table[:np_pages] = r.pages[:np_pages]
         pages = np.asarray(r.pages, np.int64)
@@ -1093,6 +1189,16 @@ class ModelRunner:
         args = [ids, pos, table, slot, last, *self._sampling([r if s.sample else None]), BOARD, write]
         extra, tag = self._host_extras([r if s.sample else None])
         args += extra  # only the post graph takes them (_piecewise)
+        span = r.prompt_logprob_rows
+        if span is not None and s.start < span[1] and s.end > span[0]:  # prompt logprobs: row i scores the next token
+            if extra:
+                raise RuntimeError(f"request {r.rid}: prompt logprobs are not scored beside a token mask or penalties")
+            targets = np.zeros(C, np.int64)
+            nxt = r.token_ids[s.start + 1 : s.end + 1]
+            targets[: len(nxt)] = nxt
+            i = list(inspect.signature(self.model.forward_prefill).parameters).index("plp_targets")
+            args += [None] * (i - len(args)) + [targets]
+            tag = (*tag, "plp")  # its own graph: the post graph with plp_targets (plain.py PlainDecoder._scored)
         if self.state is not None:
             # [row, ckpt_row, k]: an in-chunk checkpoint copies the state after k of the chunk's tokens into ckpt_row;
             # none: the scratch row receives the chunk's end, k = C.
@@ -1100,6 +1206,7 @@ class ModelRunner:
             if s.mid is not None:
                 srow[1], srow[2] = s.mid[1], s.mid[0]
             args = self._with_state("prefill", args, srow)
+        args = self._with_ngram("prefill", args, [(r.token_ids, s.start, s.end)], C)
         return self._exec("prefill", ("prefill", C, P, *tag), args)
 
     # -- speculative steps under overlap scheduling (engine/spec_async.py) ----------------
@@ -1758,3 +1865,19 @@ def rowclass_page(runner, seqs, B: int, P: int) -> int:
                            "the caller must order the chunk with rowclass_order")
     runner.rc_fallbacks += 1
     return pick_bucket(P + 1, tuple(sorted(runner.page_buckets)))
+
+
+def cc_opts(opts: dict, model, base: list, extra: list) -> dict:
+    """torch.compile options for a graph of `model` with its extra_compiler_args: the platform's and model type's
+    arguments, then the extra ones. A model with CC_REPLACE_OPT whose extra arguments name an optimization level (-O<n>)
+    gets that level instead of the platform's -O2, not after it: with both on one command line neuronx-cc 2.27 still ran
+    part of the compile at -O2 (its backend logged --optlevel 2). Without CC_REPLACE_OPT, or with no -O<n> in extra, the
+    arguments are base + extra, so a model whose hook returns () compiles, and is keyed, exactly as before. Defined at the
+    file's end, so that adding it moved no line of the code above."""
+
+    def is_opt(a: str) -> bool:
+        return a.startswith("-O") and a[2:].isdigit()
+
+    if getattr(model, "CC_REPLACE_OPT", False) and any(is_opt(a) for a in extra):
+        base = [a for a in base if not is_opt(a)]
+    return dict(opts, options={"compiler_args": list(base) + list(extra)})

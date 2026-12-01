@@ -28,15 +28,21 @@ and mixed batches are not served by these families yet: the methods the runner c
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ..engine.sampler import sample
+from ..engine.sampler import NUM_TOP_LOGPROBS, logsumexp_large, sample, sample_candidates, topk_large
 from .config import LinearSpec, ModelConfig
 from .quant import dequant
 
 NEG_INF = -1e30
+# read once: the fp32-output vocabulary head on the device (kernels/head_fp32.py), the experimental families' opt-in
+FP32_HEAD = os.environ.get("TRNRT_FP32_HEAD") == "1"
+# read once: sampling on each rank's vocabulary shard (_sample_vp, DecoderForCausalLM._sample_vp's form), the opt-in
+VP_SAMPLER = os.environ.get("TRNRT_VP_SAMPLER") == "1"
 # KV gather granularity: below this many tokens a cache is gathered by token slots, from it on by whole pages, as
 # DecoderForCausalLM._gather does.
 PAGE_GATHER_MIN_TOKENS = 2048
@@ -245,7 +251,14 @@ class PlainDecoder(nn.Module):
 
     def _head(self, h: torch.Tensor) -> torch.Tensor:
         """fp32 logits [T, V] of normalised hidden states. Vocab-parallel: each rank's shard placed by a one-hot multiply
-        and summed over the ranks (DecoderForCausalLM._head's form)."""
+        and summed over the ranks (DecoderForCausalLM._head's form). With the fp32 head (TRNRT_FP32_HEAD, load() then
+        holds the head weight transposed as head_t), _head_fp32."""
+        w_t = getattr(self, "head_t", None)
+        if w_t is not None:
+            from ..kernels import head_fp32
+
+            if head_fp32.takes(h.device, h.shape[0], h.shape[1]):
+                return self._head_fp32(h, w_t)
         w = self.embed if self.lm_head is None else self.lm_head
         if not self.vocab_parallel:
             return F.linear(h, w).float()
@@ -255,8 +268,58 @@ class PlainDecoder(nn.Module):
         full = (local.unsqueeze(1) * mine.view(1, -1, 1)).reshape(T, self.tp_size * Vr)
         return self._all_reduce(full)[:, : self.cfg.vocab_size].float()
 
+    def _head_fp32(self, h: torch.Tensor, w_t: torch.Tensor) -> torch.Tensor:
+        """_head's logits from kernels/head_fp32.py: this rank's shard [T, Vr] in fp32 straight from the tensor engine's
+        accumulator (F.linear on bf16 returns bf16: near the top a logit's bf16 step is 0.125, and candidates within it
+        tie), placed and summed over the ranks in fp32."""
+        from ..kernels import head_fp32
+
+        local = head_fp32.logits(h, w_t)
+        if not self.vocab_parallel:
+            return local
+        T, Vr = h.shape[0], self.vocab_rows
+        mine = (torch.arange(self.tp_size, device=h.device) * Vr == self.vocab_start_t).to(local.dtype)
+        full = (local.unsqueeze(1) * mine.view(1, -1, 1)).reshape(T, self.tp_size * Vr)
+        return self._all_reduce(full)[:, : self.cfg.vocab_size]
+
     def _sample(self, hn, temperature, top_p, top_k, min_p, noise, bitmask, penalties) -> torch.Tensor:
+        if VP_SAMPLER and self.vocab_parallel and self.tp_size > 1 and bitmask is None and penalties is None:
+            return self._sample_vp(hn, temperature, top_p, top_k, min_p, noise)
         return sample(self._head(hn), temperature, top_p, top_k, min_p, noise, bitmask, penalties)
+
+    def _sample_vp(self, hn: torch.Tensor, temperature, top_p, top_k, min_p, noise) -> torch.Tensor:
+        """sampler.sample(self._head(hn), ...) from each rank's shard of the logits (TRNRT_VP_SAMPLER, models/decoder.py's
+        DecoderForCausalLM._sample_vp, its arithmetic): every rank's top max(K, N) values and ids and its shard's
+        log-sum-exp, gathered with one all-reduce of zero-padded rows [B, tp (1 + 2 M)] in place of the whole
+        vocabulary's logits, then sampler.sample_candidates on their union. The same token and top N as sample(); a
+        logprob may differ in its last fp32 bits (the shards' log-sum-exps are combined). The shard's logits are the fp32
+        head's (kernels/head_fp32.py) when load() laid out head_t, else _head's bf16 matmul widened to fp32. Ids are
+        fp32 (exact below 2^24), as in decoder.py."""
+        h = hn
+        B, Vr, tp = h.shape[0], self.vocab_rows, self.tp_size
+        M = max(noise.shape[1], NUM_TOP_LOGPROBS)
+        w_t = getattr(self, "head_t", None)
+        local = None
+        if w_t is not None:
+            from ..kernels import head_fp32
+
+            if head_fp32.takes(h.device, B, h.shape[1]):
+                local = head_fp32.logits(h, w_t)  # [B, Vr] fp32
+        if local is None:
+            w = self.embed if self.lm_head is None else self.lm_head
+            local = F.linear(h, w).float()
+        mine = (torch.arange(tp, device=h.device) * Vr == self.vocab_start_t).to(torch.float32)  # [tp] one-hot
+        start = (mine * torch.arange(tp, device=h.device, dtype=torch.float32)).sum() * float(Vr)
+        col = torch.arange(Vr, device=h.device, dtype=torch.float32).view(1, Vr) + start
+        real = col < torch.full_like(col, float(self.cfg.vocab_size))  # the last shard's padding columns are not ids
+        local = torch.where(real, local, torch.full_like(local, -1e30))
+        vals, idx = topk_large(local, M)
+        part = torch.cat([logsumexp_large(local), vals, idx.float() + start], dim=1)  # [B, 1 + 2M]
+        both = self._all_reduce((part.unsqueeze(1) * mine.view(1, tp, 1)).reshape(B, tp * (1 + 2 * M)))
+        both = both.view(B, tp, 1 + 2 * M)
+        lse = torch.logsumexp(both[:, :, 0], dim=-1, keepdim=True)
+        return sample_candidates(both[:, :, 1 : 1 + M].reshape(B, tp * M), both[:, :, 1 + M :].reshape(B, tp * M),
+                                 lse, temperature, top_p, top_k, min_p, noise)
 
     @staticmethod
     def _bias(visible: torch.Tensor) -> torch.Tensor:
@@ -349,8 +412,8 @@ class PlainDecoder(nn.Module):
 
     def post_prefill(self, h, last_index, temperature, top_p, top_k, min_p, noise, board, write_slot,
                      bitmask=None, penalties=None, plp_targets=None):
-        if plp_targets is not None:
-            raise NotImplementedError("prompt logprobs")
+        if plp_targets is not None:  # prompt logprobs: models/plp.py, through _plp at this file's end (no line moves)
+            return _plp(self, h, last_index, temperature, top_p, top_k, min_p, noise, board, write_slot, plp_targets)
         out = self._sample(self._final(h).index_select(0, last_index), temperature, top_p, top_k, min_p, noise,
                            bitmask, penalties)
         board.index_put_((write_slot,), out[:, 0])
@@ -382,6 +445,13 @@ class PlainDecoder(nn.Module):
         read = torch.full((B,), -1, dtype=torch.int64, device=input_ids.device)
         h, attn = self.prep_decode(input_ids, positions, block_table, context_lens, board, read)
         return self._head(self._final(self._run_layers(h, positions, slot_mapping, attn, state_slot)))
+
+    # -- compiler arguments ----------------------------------------------------------------------
+    def extra_compiler_args(self, kind: str, rows: int) -> tuple[str, ...]:
+        """neuronx-cc arguments a graph of this model takes after the platform's and the model type's
+        (engine/model_runner.py model_compile): kind is "prefill", "decode", "verify" or "other", rows the call's query
+        rows (graph_rows). None by default, so every graph compiles, and is keyed, as before; a family overrides it."""
+        return ()
 
 
 class _LayerView:
@@ -428,6 +498,15 @@ there, after its parameters are materialised (a layer built on the meta device h
             raise KeyError("checkpoint has untied embeddings but no lm_head.weight")
         put_vocab(model.lm_head, "lm_head.weight")
     done()
+    if FP32_HEAD and device.type != "cpu":
+        # kernels/head_fp32.py reads the head weight transposed [H, Vr] (H on the tensor engine's partitions): laid out
+        # once here, on the host from the checkpoint rows, not in a graph at every call.
+        name = prefix + "embed_tokens.weight" if model.lm_head is None else "lm_head.weight"
+        start, rows, V = model.vocab_start, model.vocab_rows, cfg.vocab_size
+        stop = min(start + rows, V)
+        w_t = torch.zeros(cfg.hidden_size, rows, dtype=dtype)
+        w_t[:, : stop - start] = ck.get(name, slice(start, stop)).to(dtype).t()
+        model.register_buffer("head_t", w_t.contiguous().to(device), persistent=False)
     for i, layer in enumerate(model.layers):
         layer_done = _loader._materialize(layer, device)
         try:
@@ -441,3 +520,11 @@ there, after its parameters are materialised (a layer built on the meta device h
     if stray:
         raise RuntimeError(f"{len(stray)} tensors not on {device} after loading, e.g. {stray[:3]}")
     return model.eval()
+
+
+def _plp(model, *args):
+    """PlainDecoder.post_prefill with plp_targets: models/plp.py's scored form, defined there and reached from here so
+    that adding it moved no line of this traced file."""
+    from .plp import scored
+
+    return scored(model, *args)

@@ -24,18 +24,19 @@
   <a href="https://runanywhere.ai"><b>runanywhere.ai</b></a>
 </p>
 
-**TrnRT** is an open inference engine for large language models on AWS Trainium. It serves an OpenAI-compatible API
-from one `trn2.48xlarge`, runs decode as NKI megakernels (about one kernel per layer half), and keeps a prefix cache
-across device and host memory. **GLM-5.3-Flash is the first supported model. Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash are experimental:
-CPU-verified, not yet run on Trainium2.**
+**TrnRT** is an open inference engine for large language models on AWS Trainium. It serves an OpenAI-compatible API from
+one `trn2.48xlarge`, runs decode as NKI megakernels (about one kernel per layer half), and keeps a prefix cache across
+device and host memory. **GLM-5.3-Flash is the first supported model. Qwen3.8-27B is in preview, served on Trainium2;
+GLM-5.3 and DeepSeek-V4.1-Flash are experimental: GLM-5.3 runs on Trainium2 at a 4,096-token context, and
+DeepSeek-V4.1-Flash's first 4 layers have run there.**
 
-How we built it, with the AgentX results: [Serving GLM-5.3-Flash on one Trainium2 box with NKI layer megakernels](https://runanywhere.ai/blog/glm-5-3-flash-trainium2-nki-megakernels).
+The cards below are GLM-5.3-Flash's. How we built it, with the AgentX results: [Serving GLM-5.3-Flash on one Trainium2 box with NKI layer megakernels](https://runanywhere.ai/blog/glm-5-3-flash-trainium2-nki-megakernels).
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cards-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/cards-light.svg">
-    <img alt="3.57M tokens per minute on one trn2.48xlarge (AgentX, batch 12). 24 ms batch-8 decode step, down from 32.2 ms with NKI megakernels. $0.040 per million tokens at the spot price, $0.167 on a capacity block." src="docs/assets/cards-dark.svg" width="100%">
+    <img alt="GLM-5.3-Flash: 3.57M tokens per minute on one trn2.48xlarge (AgentX, batch 12). 24 ms batch-8 decode step, down from 32.2 ms with NKI megakernels. $0.040 per million tokens at the spot price, $0.167 on a capacity block." src="docs/assets/cards-dark.svg" width="100%">
   </picture>
 </p>
 
@@ -55,7 +56,8 @@ TrnRT engine (8 Trainium2 chips, half a `trn2.48xlarge`) delivers more tokens pe
 `latency-golden` build: MTP speculation at InferenceX's golden acceptance length (2.519), the benchmark mode, whose
 output text is not the model's. Both columns of those rows, tokens per dollar and tok/s per user, are at that synthetic
 acceptance (as H200's are at theirs), so they compare speed, never output quality. All three run GLM-5.3-Flash's FP8
-weights and are priced at AWS's Capacity Block list prices.
+weights and are priced at AWS's Capacity Block list prices. This comparison is GLM-5.3-Flash's; Qwen3.8-27B's own AgentX
+run, not compared with a GPU, is under [Benchmarks](#qwen38-27b-preview).
 
 <p align="center">
   <picture>
@@ -98,10 +100,10 @@ InferenceX's public runs; we report no accuracy score for them and did not check
 | Feature | What it does |
 |---|---|
 | **NKI megakernels** | One fused kernel per layer half for decode: KDA attention, the fused DSA layer, mHC and the MoE FFN. |
-| **1M-token context** | Sparse attention (top 2,048) and linear attention, with fixed-size state. |
+| **1M-token context** | GLM-5.3-Flash's sparse attention (top 2,048) and linear attention, with fixed-size state. |
 | **Prefix cache** | A radix tree over FP8 KV pages, plus a host-memory tier for evicted pages and state checkpoints. |
-| **Two engines per box** | Each engine is tensor-parallel over 32 logical NeuronCores, behind a session-affine router. |
-| **Three builds** | `latency`, `balanced` (the default) and `throughput`, each tuned for a band of users per engine; `--preset auto --users N` picks one. |
+| **Engines per box** | Two for GLM-5.3-Flash, each tensor-parallel over 32 logical NeuronCores, behind a session-affine router; eight of 8 for Qwen3.8-27B. |
+| **Builds** | GLM-5.3-Flash's `latency`, `balanced` (the default) and `throughput`, each tuned for a band of users per engine (`--preset auto --users N` picks one), and one for each other model: `qwen38`, `glm53`, `dsv41`. |
 | **Agent-ready APIs** | OpenAI chat, completions and Responses, the Anthropic Messages API, the native `/generate` and `/tokenize`: streaming, tool calls, reasoning output and `n` choices. |
 | **Structured outputs** | JSON schema, regex and EBNF through xgrammar, plus penalties and thinking budgets, each behind a flag. |
 | **Scheduling** | First-come, longest-prefix, shortest-prompt and priority scheduling, queue limits and five prefix-cache eviction policies. |
@@ -165,28 +167,35 @@ print(reply.choices[0].message.content)
 The full guide covers what each step needs, start-up checks, the three builds and every flag:
 [deploy](docs/DEPLOY.md) · [API](docs/API.md) · [configuration](docs/CONFIGURATION.md).
 
+**Qwen3.8-27B** (preview) takes the same steps with its own checkpoint and build: `Qwen/Qwen3.8-27B` at revision
+`1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0` in `compile shapes` and `hf download`, no `compile decisions` step (the
+model is dense), `--preset qwen38` on `compile capture` (after the `--`) and on `serve`, and `--engines 8` on `serve`:
+eight engines of 8 ranks behind the router on port 8000. GLM-5.3 (`--preset glm53`) and DeepSeek-V4.1-Flash
+(`--preset dsv41`) have builds too, experimental. [docs/CONFIGURATION.md](docs/CONFIGURATION.md) lists each build.
+
 ## Supported hardware and models
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/support-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/support-light.svg">
-    <img alt="Hardware: AWS Trainium2 (trn2.48xlarge, 16 chips, 96 GiB HBM each, Neuron SDK 2.32), supported. Models: GLM-5.3-Flash (320B MoE, 18B active, FP8, 1M-token context), supported. More open models: coming soon." src="docs/assets/support-dark.svg" width="100%">
+    <img alt="Hardware: AWS Trainium2 (trn2.48xlarge, 16 chips, 96 GiB HBM each, Neuron SDK 2.32), supported. Models: GLM-5.3-Flash (320B MoE, 18B active, FP8, 1M-token context), supported. Qwen3.8-27B (dense, BF16, 262,144-token context, qwen38 build), preview. GLM-5.3 (MoE, FP8, 4,096-token context, glm53 build), experimental. DeepSeek-V4.1-Flash (MoE, MXFP4 experts, first 4 layers, dsv41 build), experimental. More open models: coming soon." src="docs/assets/support-dark.svg" width="100%">
   </picture>
 </p>
 
 | Target | Status |
 |---|---|
-| **AWS Trainium2**, `trn2.48xlarge` (16 chips, 2 engines × TP 32, LNC 2) | ✅ Supported |
+| **AWS Trainium2**, `trn2.48xlarge` (16 chips, LNC 2: 2 engines × TP 32 for GLM-5.3-Flash, 8 × TP 8 for Qwen3.8-27B, 1 × TP 64 for GLM-5.3 and DeepSeek-V4.1-Flash) | ✅ Supported |
 | **[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)** (320B MoE, 18B active, FP8, 1M-token context) | ✅ Supported |
-| **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (dense, Gated DeltaNet and gated attention, BF16) | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
-| **[GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)** (MoE, latent attention with a sparse indexer, FP8) | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
-| **[DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)** (MoE with MXFP4 experts, compressed sparse attention, Engram) | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
+| **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (dense, Gated DeltaNet and gated attention, BF16) | 🔬 Preview: served on Trainium2 (`--preset qwen38`), checked against an fp32 reference ([results](docs/MODELS.md#on-trainium2)) |
+| **[GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)** (MoE, latent attention with a sparse indexer, FP8) | 🧪 Experimental: runs on Trainium2 at 4,096 tokens (`--preset glm53`) ([results](docs/MODELS.md#on-trainium2)) |
+| **[DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)** (MoE with MXFP4 experts, compressed sparse attention, Engram) | 🧪 Experimental: its first 4 layers ran on Trainium2 (`--preset dsv41`), before a later fix to its selection ([results](docs/MODELS.md#on-trainium2)) |
 | More open models | 🔜 Coming soon. [Request a model](https://github.com/RunanywhereAI/trnrt/issues/new?template=30-model-request.yml) |
 
 GLM-5.3-Flash is where TrnRT starts. An experimental model's code is in the tree and matches an upstream reference on
-CPU on reduced configurations, but it has not run on Trainium2 here and no device number is claimed for it: [docs/MODELS.md](docs/MODELS.md)
-says what each one has and what it still needs. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#adding-a-model-family)
+CPU on reduced configurations; it may run on Trainium2, but it has not passed every correctness check fixed in advance
+there, so no served number is claimed for it. A preview model has passed them. [docs/MODELS.md](docs/MODELS.md) says
+what each one has and what it still needs. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#adding-a-model-family)
 describes what a new model family needs.
 
 ## Benchmarks
@@ -214,9 +223,37 @@ builds replace. At release 0.1.0, this repository passed these checks against th
 - Serving: the two-engine serve in the [Quickstart](#quickstart) passed end to end on the device.
 
 On 0.2.0's code with the serve fixes (24-25 Nov 2026), the builds read EQUAL against their reference builds, with
-bitwise-equal outputs on the device, and the comparison with H100 and H200 above is a run of that code. 0.3.0 then
-added the experimental model families, with a dispatch in two traced files: none of these checks, nor the two-engine
-serve, has run on the device for 0.3.0 yet ([KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md#verification-status)).
+bitwise-equal outputs on the device, and the comparison with H100 and H200 above is a run of that code. 0.3.0 added the
+other model families behind a dispatch in two traced files. They first ran on Trainium2 on 30 Nov - 1 Dec 2026, on the
+code of pull request [#63](https://github.com/RunanywhereAI/trnrt/pull/63) before its review fixes, and on that code
+`tools/graph_equiv.py` finds every graph of GLM-5.3-Flash's three builds equal to 0.2.0's. Neither that comparison nor
+the device checks, nor the two-engine serve, has been run on 0.4.0's own commit
+([KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md#verification-status)).
+
+### Qwen3.8-27B (preview)
+
+The `qwen38` build: 8 engines of 8 ranks on one `trn2.48xlarge`, at most 2 requests running per engine. AgentX
+([docs/AGENTX.md](docs/AGENTX.md)): agentx-harness 1.0.12 on a separate client, the public trace set, scored with
+InferenceX's definitions per 16 chips (the whole box). The points ran in the order 32, 16, 8 users, every engine's
+prompt cache flushed before each, with `--max-context-length 262144` (the model's own context):
+
+| Users | Profiled minutes | Requests / min | Tokens/s per chip | P90 tok/s per user | First token p50 / p90 | Prompt read from the cache | Tokens per $ (millions): AWS Capacity Block / SemiAnalysis's rate |
+|---|---|---|---|---|---|---|---|
+| 32 | 60 (1,532 requests) | 25.3 | 2,297 | 24.2 | 9.9 s / 76.6 s | 93.4% | 3.70 / 14.26 |
+| 16 | 60 (1,209 requests) | 20.1 | 1,969 | 25.4 | 1.3 s / 20.7 s | 94.0% | 3.17 / 12.22 |
+| 8 | 30 (379 requests) | 12.5 | 1,258 | 24.8 | 1.7 s / 18.2 s | 94.8% | 2.03 / 7.81 |
+
+<sub>Measured 30 Nov - 1 Dec 2026 on Neuron SDK 2.32, on the code of pull request
+[#63](https://github.com/RunanywhereAI/trnrt/pull/63) before its review fixes; self-run, not an official InferenceX
+result, and not compared with a GPU here. P90 tok/s per user: 1 / the p90 inter-token latency. Prompt read from the
+cache: the share of the profiled requests' input tokens the server reported as cached. Tokens per $: total tokens
+(input, cached input included, and output) at AWS's Capacity Block list price for trn2.48xlarge, $2.235 per chip-hour
+(read 24 Nov 2026), and at SemiAnalysis's rate for trn2, $0.58 per chip-hour. With at most 2 running per engine, a box
+decodes 16 requests at once; at 32 users the rest wait. Every point is a valid submission by the harness's own check.
+The 8-user point ran 30 minutes, to end within the run's time window. On the same serve, GSM8K is 97.42% (± 0.44; 1,319
+problems, 5-shot, strict match) and the needle 3 of 3. Every table and how each was checked:
+[docs/RESULTS.md](docs/RESULTS.md#qwen38-27b); GLM-5.3's and DeepSeek-V4.1-Flash's device checks, with what they did not
+pass, are there too.</sub>
 
 ## How it works
 
@@ -228,9 +265,11 @@ serve, has run on the device for 0.3.0 yet ([KNOWN_ISSUES.md](docs/KNOWN_ISSUES.
   </picture>
 </p>
 
-Decode is not limited by memory bandwidth here; small instructions, kernel boundaries and exposed collectives dominate it. So
-each decode megakernel follows three rules: keep the working set in SBUF, use both physical cores symmetrically, and move
-the collectives into the kernel. [docs/MEGAKERNELS.md](docs/MEGAKERNELS.md) walks through every kernel.
+Decode is not limited by memory bandwidth here; small instructions, kernel boundaries and exposed collectives dominate
+it. So each decode megakernel follows three rules: keep the working set in SBUF, use both physical cores symmetrically,
+and move the collectives into the kernel. [docs/MEGAKERNELS.md](docs/MEGAKERNELS.md) walks through every kernel. The
+diagram is GLM-5.3-Flash's layout; each other model's build sets its own tensor-parallel degree, and the
+`serve --engines` option sets the number of engines to match ([docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
 
 ## Repository layout
 
@@ -239,7 +278,7 @@ trnrt/
 ├── __main__.py   CLI: serve, engine, compile
 ├── serve/        OpenAI API, session-affine router, output parsers
 ├── engine/       scheduler, prefix caches, tensor parallelism
-├── models/       GLM-5.3-Flash: KDA, DSA, mHC, MoE, FP8 loading; the experimental families
+├── models/       GLM-5.3-Flash: KDA, DSA, mHC, MoE, FP8 loading; Qwen3.8-27B, GLM-5.3, DeepSeek-V4.1-Flash
 ├── kernels/      NKI decode megakernels and prefill kernels
 └── compile/      offline compile: shapes, capture, neuronx-cc, strip
 docker/           the serving and compile image
@@ -274,9 +313,10 @@ report a vulnerability.
 
 ## Acknowledgments
 
-Thanks to the AWS Neuron team for NKI and its documentation, to Z.ai for releasing GLM-5.3-Flash, and to SemiAnalysis
-for AgentX and its public traces. TrnRT includes code derived from other Apache-2.0 projects: see [NOTICE](NOTICE)
-and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Thanks to the AWS Neuron team for NKI and its documentation, to Z.ai for releasing GLM-5.3-Flash and GLM-5.3, to the
+Qwen team and DeepSeek for Qwen3.8-27B and DeepSeek-V4.1-Flash, and to SemiAnalysis for AgentX and its public traces.
+TrnRT includes code derived from other Apache-2.0 projects: see [NOTICE](NOTICE) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## License
 

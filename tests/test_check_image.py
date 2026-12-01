@@ -44,10 +44,29 @@ def test_glm5_next_is_required(ci, monkeypatch):
         ci.glm5_next()
 
 
-def test_the_image_pins_a_transformers_with_glm5_next():
+def image_pins(dockerfile: str) -> dict:
+    """The transformers and tokenizers versions the Dockerfile installs, the last install of each winning: a pin on a
+    pip line, or in a hash-locked file a pip line installs (`-r /opt/trnrt/requirements/....txt`, the checkout copied to
+    /opt/trnrt), read in place of that reference so the install order holds."""
+
+    def locked(m):
+        with open(os.path.join(ROOT, m.group(1))) as f:
+            return f.read()
+
+    df = re.sub(r"-r /opt/trnrt/(\S+\.txt)", locked, dockerfile)
+    return dict(re.findall(r"\b(transformers|tokenizers)==(\d+\.\d+\.\d+)\b", df))
+
+
+def test_a_later_downgrade_of_the_locked_pin_is_seen():
     with open(os.path.join(ROOT, "docker", "Dockerfile")) as f:
         df = f.read()
-    pins = dict(re.findall(r"\b(transformers|tokenizers)==(\d+\.\d+\.\d+)\b", df))
+    assert image_pins(df)["transformers"] == "5.17.0"
+    assert image_pins(df + "\nRUN pip install transformers==5.15.0\n")["transformers"] == "5.15.0"
+
+
+def test_the_image_pins_a_transformers_with_glm5_next():
+    with open(os.path.join(ROOT, "docker", "Dockerfile")) as f:
+        pins = image_pins(f.read())
     assert set(pins) == {"transformers", "tokenizers"}, pins
     # 5.17.0 has glm5_next; the base image's 5.15.0 does not
     assert tuple(int(x) for x in pins["transformers"].split(".")) >= (5, 17, 0), pins

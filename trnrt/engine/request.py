@@ -33,6 +33,12 @@ class SamplingParams:
     # among the first min_tokens output tokens.
     grammar: GrammarSpec | None = None
     min_tokens: int = 0
+    # Prompt logprobs (vLLM `prompt_logprobs`; engine-level, for tools: the API refuses the field): for every prompt
+    # position from prompt_logprobs_start on (SGLang `logprob_start_len`), the prompt token's logprob and rank plus the
+    # top-n alternatives, from the prefill path. Position 0 has none. Only PlainDecoder models score them. Declared last,
+    # so every field before them keeps its position.
+    prompt_logprobs: int | None = None
+    prompt_logprobs_start: int = 0
 
     @property
     def has_penalties(self) -> bool:
@@ -101,6 +107,9 @@ class Request:
     finish_reason: str | None = None
     # Per output token, when params.logprobs is set: (logprob, top ids, top logprobs).
     logprobs: list[tuple[float, list[int], list[float]]] = field(default_factory=list)
+    # Per prompt position >= max(1, params.prompt_logprobs_start), when prompt_logprobs is set:
+    # position -> (logprob, rank, top ids, top logprobs).
+    prompt_logprobs: dict[int, tuple[float, int, list[int], list[float]]] = field(default_factory=dict)
     first_token_time: float | None = None
     finish_time: float | None = None
     # Thinking budget state: inside the reasoning span, its token count, output tokens
@@ -171,6 +180,18 @@ class Request:
     @property
     def num_prompt(self) -> int:
         return len(self.prompt_ids)
+
+    @property
+    def prompt_logprob_rows(self) -> tuple[int, int] | None:
+        """[first, last) positions whose prefill rows yield the prompt logprobs still missing (row q scores prompt token
+        q + 1), or None when none is asked for or pending."""
+        p = self.params
+        if p.prompt_logprobs is None:
+            return None
+        first = max(1, p.prompt_logprobs_start) - 1
+        if first >= self.num_prompt - 1 or len(self.prompt_logprobs) >= self.num_prompt - 1 - first:
+            return None
+        return first, self.num_prompt - 1
 
     @property
     def output_ids(self) -> list[int]:

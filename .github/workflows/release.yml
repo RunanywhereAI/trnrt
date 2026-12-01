@@ -25,6 +25,7 @@ on:
       - ".github/workflows/release.yml"
       - "docker/**"
       - "pyproject.toml"
+      - "requirements/image.txt"
       - "tools/release_plan.py"
   workflow_dispatch:
 
@@ -79,9 +80,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - run: pip install build twine
+      - run: pip install --require-hashes -r requirements/ci-tools.txt
       - name: Build, with timestamps fixed to the commit's so a rebuild of it gives the same files
-        run: SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python -m build
+        run: SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python -m build --no-isolation
       - run: twine check --strict dist/*
       - name: Checksums
         run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS

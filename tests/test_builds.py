@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import inspect
+import json
 import logging
 import os
 import subprocess
@@ -106,10 +107,88 @@ EXPECTED = {
     },
     "balanced": BALANCED,
     "throughput": {**BALANCED, "decode_batch_buckets": (16, 24), "kv_cache_gb": 5.25},
+    # Qwen3.8-27B: tp 8 (its 4 KV and 16 key heads), its own 262,144-token context, a bf16 KV cache
+    "qwen38": {
+        **COMMON,
+        "tp": 8,
+        "max_model_len": 262_144,
+        "kv_cache_dtype": "auto",
+        "prefill_page_buckets": (128, 1024),
+        "max_num_seqs": 16,
+        "max_running": 2,
+        "decode_batch_buckets": (1, 2),
+        "page_buckets": (128, 512, 1024),
+        "kv_cache_gb": 10.0,
+        "state_checkpoints": 16,
+        "state_seats": 8,
+        "state_spec_seats": None,
+        "spec_method": None,
+        "spec_max_batch": 0,
+        "plain_decode": True,
+        "host_cache_gb": 4.0,
+        "host_cache_ckpt_frac": 0.5,
+        "host_cache_batch": False,
+        "host_cache_save_once": False,
+        "pool_ascending": False,
+    },
+    # GLM-5.3: one engine of the box at tp 64, FP8 KV, no recurrent state (no checkpoints, no host tier)
+    "glm53": {
+        **COMMON,
+        "tp": 64,
+        "max_model_len": 4096,
+        "max_prefill_tokens": 1024,
+        "prefill_token_buckets": (512, 1024),
+        "prefill_page_buckets": (16,),
+        "max_num_seqs": 16,
+        "max_running": 16,
+        "decode_batch_buckets": (1, 2, 4, 8, 16),
+        "page_buckets": (16,),
+        "kv_cache_gb": 3.0,
+        "state_checkpoints": 0,
+        "state_seats": 16,
+        "state_spec_seats": None,
+        "spec_method": None,
+        "spec_max_batch": 0,
+        "plain_decode": True,
+        "host_cache_gb": 0.0,
+        "host_cache_ckpt_frac": 0.5,
+        "host_cache_batch": False,
+        "host_cache_save_once": False,
+        "pool_ascending": False,
+    },
+    # DeepSeek-V4.1-Flash: one engine of the box at tp 64, 4,096 tokens of context in 32-token pages, 1,024-token
+    # prefill chunks, bf16 KV, a state checkpoint per seat, no host tier
+    "dsv41": {
+        **COMMON,
+        "moe_kernel": "xla",
+        "tp": 64,
+        "page_size": 32,
+        "max_model_len": 4096,
+        "kv_cache_dtype": "auto",
+        "max_prefill_tokens": 1024,
+        "prefill_token_buckets": (1024,),
+        "prefill_page_buckets": (128,),
+        "max_num_seqs": 16,
+        "max_running": 16,
+        "decode_batch_buckets": (1, 2, 4, 8, 16),
+        "page_buckets": (128,),
+        "kv_cache_gb": 1.0,
+        "state_checkpoints": 16,
+        "state_seats": 16,
+        "state_spec_seats": None,
+        "spec_method": None,
+        "spec_max_batch": 0,
+        "plain_decode": True,
+        "host_cache_gb": 0.0,
+        "host_cache_ckpt_frac": 0.5,
+        "host_cache_batch": False,
+        "host_cache_save_once": False,
+        "pool_ascending": False,
+    },
 }
 # The recurrent-state pool's rows: the scratch row, the seats' rows (1 + spec_k for a seat that speculates), the
 # checkpoint rows and the zero row.
-STATE_ROWS = {"latency": 34, "balanced": 50, "throughput": 50}
+STATE_ROWS = {"latency": 34, "balanced": 50, "throughput": 50, "qwen38": 26, "glm53": 18, "dsv41": 34}
 
 
 @pytest.fixture(autouse=True)
@@ -125,8 +204,8 @@ def _diff(a: EngineConfig, b: EngineConfig) -> dict:
     return {f.name: getattr(b, f.name) for f in dataclasses.fields(a) if getattr(a, f.name) != getattr(b, f.name)}
 
 
-def test_the_builds_are_three():
-    assert sorted(cli.PRESETS) == ["balanced", "latency", "throughput"]
+def test_the_builds_are_glm_flashs_three_and_one_per_family():
+    assert sorted(cli.PRESETS) == ["balanced", "dsv41", "glm53", "latency", "qwen38", "throughput"]
     assert sorted(cli.BUILD_FIELDS) == sorted(cli.PRESETS)
     assert cli.DEFAULT_PRESET == "balanced"
 
@@ -169,13 +248,81 @@ def test_the_kda_routes_of_each_build():
         "latency": True,
         "balanced": False,
         "throughput": False,
+        "qwen38": False,
+        "glm53": False,
+        "dsv41": False,
     }
     for f in ("mhc_seam", "shell_mix_row_split", "state_ckpt_mid_export"):
         assert {n: cli.BUILD_FIELDS[n][f] for n in cli.PRESETS} == {
             "latency": False,
             "balanced": False,
             "throughput": True,
+            "qwen38": False,
+            "glm53": False,
+            "dsv41": False,
         }, f
+
+
+def _ckpt(tmp_path, arch):
+    d = tmp_path / arch
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps({"architectures": [arch]}))
+    return str(d)
+
+
+def test_the_flash_architecture_names_are_the_models():
+    from trnrt.models import glm5_next
+
+    assert tuple(glm5_next.ARCHITECTURES) == cli.FLASH_ARCHITECTURES
+
+
+def test_a_model_runs_only_its_own_builds_on_a_neuroncore(tmp_path, monkeypatch):
+    """A family's model under a GLM-5.3-Flash build is refused at once, naming its own build (it was refused deep in
+    EngineConfig: "dsa_row_classes: B 16 is not a decode bucket"); a family build under GLM-5.3-Flash too; a family
+    with no build yet says so. On a CPU nothing is checked: the device routes are off there."""
+    qwen, flash = (
+        _ckpt(tmp_path, "Qwen3_5ForConditionalGeneration"),
+        _ckpt(tmp_path, "Glm5NextForConditionalGeneration"),
+    )
+    glm53 = _ckpt(tmp_path, "GlmMoeDsaForCausalLM")
+    dsv41 = _ckpt(tmp_path, "DeepseekV41ForCausalLM")
+    for build in ("balanced", "throughput", "latency"):
+        with pytest.raises(SystemExit, match="--preset qwen38"):
+            cli.engine_config(["--model", qwen, "--preset", build])
+        assert cli.build_refusal(flash, build, "neuron") is None
+    assert cli.engine_config(["--model", qwen, "--preset", "qwen38"]).tp == 8
+    with pytest.raises(SystemExit, match="qwen3_5 family's build"):
+        cli.engine_config(["--model", flash, "--preset", "qwen38"])
+    with pytest.raises(SystemExit, match="--preset glm53"):
+        cli.engine_config(["--model", glm53, "--preset", "balanced"])
+    assert cli.build_refusal(glm53, "glm53", "neuron") is None
+    with pytest.raises(SystemExit, match="--preset dsv41"):
+        cli.engine_config(["--model", dsv41, "--preset", "balanced"])
+    assert cli.build_refusal(dsv41, "dsv41", "neuron") is None
+    with pytest.raises(SystemExit, match="deepseek_v41 family's build"):
+        cli.engine_config(["--model", flash, "--preset", "dsv41"])
+    with pytest.raises(SystemExit, match="--preset dsv41"):
+        cli.engine_config(["--model", dsv41, "--preset", "glm53"])
+    # a family without an entry has no device build yet, and says so
+    monkeypatch.delitem(cli.FAMILY_BUILDS, "deepseek_v41")
+    with pytest.raises(SystemExit, match="no device build yet"):
+        cli.engine_config(["--model", dsv41, "--preset", "balanced"])
+    assert cli.build_refusal(qwen, "balanced", "cpu") is None
+    assert cli.build_refusal("zai-org/GLM-5.3-Flash", "qwen38", "neuron") is None  # a Hub id: checked by the engine
+
+
+def test_a_family_build_runs_none_of_glm_flashs_kernel_routes():
+    """qwen38's engine, on the device, takes no DSA row classes or other GLM-5.3-Flash route: with balanced's, a Qwen
+    engine on a NeuronCore was refused at start ("dsa_row_classes: B 16 is not a decode bucket")."""
+    c = _cfg("--preset", "qwen38")
+    assert (c.dsa_row_classes, c.dsa_rowsplit_layout, c.kda_shell, c.mhc_seam, c.dsa_slots_pipe_rows) == (
+        "",
+        "",
+        False,
+        False,
+        0,
+    )
+    assert c.tp == 8 and c.max_model_len == 262_144 and c.kv_cache_dtype == "auto"
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))
@@ -205,6 +352,9 @@ def test_the_decode_families_of_each_build():
         "latency": ((), (1, 2, 4, 6, 8)),
         "balanced": ((8, 16, 24), (8, 16, 24)),
         "throughput": ((16, 24), (16, 24)),
+        "qwen38": ((1, 2), (1, 2)),
+        "glm53": ((1, 2, 4, 8, 16), (1, 2, 4, 8, 16)),
+        "dsv41": ((1, 2, 4, 8, 16), (1, 2, 4, 8, 16)),
     }
 
 
@@ -424,6 +574,9 @@ def test_the_docs_document_the_builds():
         "--preset latency",
         "--preset balanced",
         "--preset throughput",
+        "--preset qwen38",
+        "--preset glm53",
+        "--preset dsv41",
         "--preset auto",
         "--users",
         "--max-running",
@@ -431,3 +584,24 @@ def test_the_docs_document_the_builds():
         assert s in doc, s
     for old in cli.DEPRECATED:
         assert f"`{old}`" in doc, old
+
+
+def test_every_glm53_graph_shape_has_a_device_selection():
+    """GLM-5.3's indexer selects on a NeuronCore through kernels/dsa_topk.py and refuses a shape the kernel does not hold
+    (models/mla_rope.select), so every decode bucket x page bucket and every prefill bucket x prefill page bucket of its
+    build whose keys exceed index_topk must be within the kernel's limit, or the build would be refused at capture."""
+    from trnrt.kernels import dsa_topk
+
+    ecfg = _cfg("--preset", "glm53")
+    ps, topk = ecfg.page_size, 2048  # GLM-5.3's index_topk
+    shapes = [(b, p * ps) for b in ecfg.decode_batch_buckets for p in ecfg.resolved_page_buckets()]
+    shapes += [(c, p * ps) for c in ecfg.resolved_prefill_token_buckets() for p in ecfg.resolved_prefill_page_buckets()]
+    selected = [(rows, keys) for rows, keys in shapes if keys > topk]
+    assert selected, "the build's shapes never select: the check would be vacuous"
+    assert all(dsa_topk.supported(rows, keys) for rows, keys in selected), [
+        (rows, keys) for rows, keys in selected if not dsa_topk.supported(rows, keys)
+    ]
+    # the limit bites: the build's earlier 131,072-token page bucket would not have been held at 16 decode rows
+    assert not dsa_topk.supported(16, 512 * ps)
+    # and its prefill chunks stay at most 1,024 rows: a 4,096-row chunk's per-head index scores alone are 2 GiB
+    assert max(ecfg.resolved_prefill_token_buckets()) <= 1024

@@ -239,7 +239,12 @@ def expected(c):
     return out
 
 
-@pytest.mark.parametrize("build_name", sorted(cli.PRESETS))
+# The stub is GLM-5.3-Flash's runner (a recurrent model with state checkpoints), so it takes GLM-5.3-Flash's builds; a
+# family's build (FAMILY_BUILDS) serves another model, with its own graphs (GLM-5.3's takes no checkpoints at all).
+FLASH_BUILDS = sorted(set(cli.PRESETS) - {b for bs in cli.FAMILY_BUILDS.values() for b in bs})
+
+
+@pytest.mark.parametrize("build_name", FLASH_BUILDS)
 def test_the_warmup_requests_exactly_the_graphs_the_families_name(monkeypatch, build_name):
     runner, ecfg, _ = build(build_name, monkeypatch)
     runner.warmup()

@@ -1,4 +1,4 @@
-"""DeepSeek-V4.1-Flash as an engine model: the paged compressed-key caches, the per-request state rows and the in-graph
+"""DeepSeek-V4.1-Flash as an engine model: the paged compressed-key caches, the per-request state rows and the host's
 Engram ids around the decoder of dsv41_model, behind the runner's contract (`models/plain.py` PlainDecoder).
 
 What the engine gives a model: a page pool addressed by one block table per request, a state pool of rows (a request's
@@ -13,8 +13,6 @@ row, and checkpoint rows for the prefix cache), and graphs called as `forward_de
   open group     STATE row, `rec` pool of the same pseudo layer: [ratio-2 key sources, 2 (kv, score), head_dim] in fp32,
                  the last token's compressor inputs, which a ratio-2 group whose first token ended the previous step
                  needs. Ratio 1 has no open group. Only ratios 1 and 2 exist (checked).
-  Engram history STATE row, `rec` pool of a second pseudo layer (only with Engram layers): the compressed ids of the
-                 last max_ngram_size - 1 tokens, fp32 (an id below 2^24 is exact), oldest first.
   compressed     PAGES: the K cache of one pseudo KV layer per key SOURCE (not per layer) holds the compressed latents,
   keys           its V cache the index keys. An entry of ratio r is stored as r PIECES in the r token slots of its
                  group (entry j, piece i at token position j * r + i), so entries advance at token rate on the
@@ -22,7 +20,7 @@ row, and checkpoint rows for the prefix cache), and graphs called as `forward_de
                  second request into a page the first one still owns.
 
 Every row copy the engine makes (prefix checkpoints, restoring one, moving a seat) copies the state pools whole, so the
-ring, the open groups and the history follow the request through all of them with no model code. A page boundary must
+ring and the open groups follow the request through all of them with no model code. A page boundary must
 not split a compressed group (a prefix hit would then close a group in a shared page), so `bind_kv_cache` refuses a page
 size that is not a multiple of every ratio.
 
@@ -30,17 +28,18 @@ state_slot: decode [B], the rows of the B sequences (padded rows: the scratch ro
 which nothing real reads); prefill [row, ckpt_row, k]: the chunk's row, and the row that takes the state after the
 chunk's first k real rows (the prefix cache's in-chunk checkpoint; k = C and the scratch row mean none). A sequence
 whose first position is 0 needs no zeroed row: every read of state is of a position the sequence itself wrote or is
-masked by position (a ring slot of a negative position, the look-back of Engram before the start of the sequence).
+masked by position (a ring slot of a negative position).
 Padding never writes a live row's state or a real page: padded prefill rows (slot_mapping below page_size) and padded
 decode rows write only the scratch state row 0 and slots of the null page.
 
-Engram ids are computed in the graph. The runner passes no host ids, so the embedding step also hands the graph the
-compressed id of every input token (`_hidden_in`: three base-256 digits after the embedding, exact in any float dtype),
-and the graph hashes the n-grams ending at each position from those and the history row (`_engram_ids`), with the
-reference's look-back rules (a look-back before the start of the sequence reads the pad id). Design concern for a device
-(not run on one): the hash is int64 multiply, XOR and modulo on values up to 2^63 and the table split divides by a row
-count, which is not exact on an accelerator whose integer products go through fp32; such a device would need these steps
-on the host or in limb arithmetic. On the CPU the ids equal the reference's hash (tests/test_deepseek_v41_engine.py).
+Engram ids are hashed on the host (`host_ids`, dsv41_engram.EngramHostIds, set at load): the hash is int64 multiply,
+XOR and modulo on values up to 2^63, and the table split divides by a row count, which a device whose integer products
+go through fp32 does not compute exactly. The runner passes every call's rows as `ngram_ids` [rows, width] (each rank's
+owner and local row of every n-gram, zeros for padding rows), and the engine steps the model without overlap, since the
+ids read every input token. The first graph of a call (the prefill's prep graph; the whole decode graph) looks every
+Engram layer up with ONE all-reduce (dsv41_engram.lookup_rows) and carries the rows beside the embedding in the hidden
+state, h [rows, dim + Engram width], to the layers. The ids equal the reference's stateful hash
+(tests/test_deepseek_v41_engine.py).
 
 Prefill is ONE graph over all layers. The runner cuts prefill into runs of layers and a layer's attention selects with
 the top-k of the last index layer before it, which a cut in between would have to carry across graphs; `group_fn`
@@ -51,24 +50,23 @@ attention of a whole chunk against every cached entry, is larger than the layer 
 device path would want the runner to cut at index layers, or the selection carried between graphs.
 
 Write form. A graph that writes one tensor from several places (a ring per layer, the open groups per source and half,
-a request's row and its checkpoint row) is a pattern to avoid on the device: the design keeps each tensor to one write
-per graph, after its last read (not yet run there; the CPU validates the values, not the device schedule).
-`EngineCaches` therefore has a deferred form: every write of the graph is queued under a string tag and `flush()`,
-called once after the last layer, writes each tensor with ONE flat `index_copy_` of the concatenated rows. It is used
-for a prefill chunk (always: each ring layer, open group and history row is written for the request's row and for the
-checkpoint row) and for decode at B >= 2; decode at B = 1 keeps its in-place writes. Grouping is by tag, never by
-`id(tensor)`: an id() of a tensor in traced code makes the tracer guard on that tensor's identity, which is avoided.
-The values written are the same as in place (the CPU caches are bit-equal, tests/test_deepseek_v41_engine.py). What is
-deferred, and why no read of the graph needs it:
-- the window ring [rows, layers, W, D], and the open groups and the Engram history: a layer reads only its own ring
-  entry and a source's open-group entry, and reads each before its single write; no entry is written and then read
-  again in the same graph.
+a request's row and its checkpoint row), with reads of it between the writes, went wrong on trn2 once a step had two or
+more rows: a later layer's ring entries landed in an earlier layer's slots. All the reads first, then ONE combined flat
+`index_copy_` per tensor, was right. `EngineCaches` therefore has a deferred form: every write of the graph is queued
+under a string tag and `flush()`, called once after the last layer, writes each tensor with ONE flat `index_copy_` of
+the concatenated rows. It is used for a prefill chunk (always: each ring layer and open group is written for the
+request's row and for the checkpoint row) and for decode at B >= 2; decode at B = 1 keeps its in-place writes. Grouping
+is by tag, never by `id(tensor)`: an id() of a tensor in traced code makes the tracer guard on that tensor's identity,
+which is avoided. The values written are the same as in place (the CPU caches are bit-equal,
+tests/test_deepseek_v41_engine.py). What is deferred, and why no read of the graph needs it:
+- the window ring [rows, layers, W, D] and the open groups: a layer reads only its own ring entry and a source's
+  open-group entry, and reads each before its single write; no entry is written and then read again in the same graph.
 - the paged compressed latents and index keys of each key source: a layer that reads them in the graph takes the entries
   produced in this same graph from their in-graph values (`dsv41_attn._substitute`, which overrides exactly the
   entries a source writes), so no read depends on the write having landed; entries the graph does not write are read
   as they were, and no graph reads a cache after scattering into it.
-Several padded decode rows share the scratch state row and the null page's slots: the rows they write there are equal
-(or never read), so the order within one `index_copy_` does not matter.
+No two writes of one flush that carry DIFFERENT values share a destination that is read (`flush`), so the plain
+`index_copy_` needs no ordering between them.
 
 Not served: speculative decoding (the checkpoint's draft head is not part of this model), mixed batches, an FP8 KV
 cache, experts other than the dense slots of the XLA path, attention tensor parallelism that differs from tp (DP
@@ -83,11 +81,12 @@ from torch import nn
 
 from . import dsv41_attn as A
 from .deepseek_v41 import hc_collapse
-from .dsv41_engram import compressed_token_map, rows_per_rank
+from .dsv41_engram import compressed_token_map
 from .dsv41_model import Block, source_maps, tp_moe_layout, vocab_logits
 from .plain import PlainDecoder
 
-DIGITS = 3  # base-256 digits of a compressed token id carried beside the embedding: ids up to 2^24
+# neuronx-cc refuses a graph past 5M instructions; the prefill graphs lift that (extra_compiler_args)
+PREFILL_INSTRUCTION_LIMIT = "--internal-max-instruction-limit=30000000"
 
 
 def _imod(x: torch.Tensor, d: int) -> torch.Tensor:
@@ -185,31 +184,22 @@ class EngineCaches(A.Caches):
         entry[2].append(vals)
 
     def flush(self) -> None:
-        """The deferred writes, after every read of the graph: ONE flat index_copy_ per tensor, of the rows in the order
-        of the calls that queued them. index_copy_ leaves a destination that appears twice in its index undefined, so
-        every row of a destination written more than once carries the value of the LAST queued row of that destination:
-        whichever copy lands, the later value does, as it would in place. The shapes are static (no row is dropped) and
-        nothing is sorted: an amax scatter of the queue positions over the tensor's rows finds each destination's last
-        queued row. Whether that scatter lowers on the device is not known (not run there)."""
+        """The deferred writes, after every read of the graph: ONE flat index_copy_ per tensor of the concatenated rows,
+        in the order of the calls that queued them, as the combined write that ran right on trn2 does. index_copy_
+        leaves a destination that appears twice in its index undefined, and no write here needs an order, because a
+        destination is named twice in one flush only where any order gives the same bytes or nobody reads them:
+        - state rows (ring, open groups): a live row is a request's own state row, and a request is in a call once,
+          so live writes never share one. A destination repeats only at the scratch row 0, which padded decode rows
+          share (and the warmup's prefill, whose row and checkpoint row are both 0); a row that writes there has no
+          live position, so every such write carries what row 0 held before the graph: equal values.
+        - pages (compressed latents, index keys): a live entry goes to its own token slot of a page its request owns,
+          and entries are distinct. A dead one goes to slots 1 .. page_size - 1 of the null page in turn, where several
+          may meet with different values; nothing reads those slots unmasked (a padded row reads slot 0 only, and a
+          real row's null-page entries are past its reach, zeroed before any matmul).
+        The CPU applies the rows in order, as the immediate form does, so its caches stay bit-equal to that form's."""
         for target, slots, vals in self._pending.values():
-            slot, val = torch.cat(slots), torch.cat(vals)
-            order = torch.arange(slot.numel(), device=slot.device)
-            last = torch.full((target.shape[0],), -1, dtype=order.dtype, device=slot.device)
-            last = last.scatter_reduce(0, slot, order, reduce="amax")  # each destination's last queued row
-            target.index_copy_(0, slot, val[last[slot]])
+            target.index_copy_(0, torch.cat(slots), torch.cat(vals))
         self._pending.clear()
-
-    def put_history(self, new: torch.Tensor, new_ckpt: torch.Tensor | None) -> None:
-        """The Engram history rows after the step (and, for a prefill chunk, after its first k rows)."""
-        hist = self.m.hist
-        if self.defer:
-            rows = self.rows if self.ckpt is None else torch.cat([self.rows, self.ckpt[0]])
-            vals = new if self.ckpt is None else torch.cat([new, new_ckpt])
-            self._stage("hist", hist, rows, vals)
-            return
-        hist.index_put_((self.rows,), new)
-        if self.ckpt is not None:
-            hist.index_put_((self.ckpt[0],), new_ckpt)
 
     def write(self, group: str, key: int, idx: torch.Tensor, val: torch.Tensor, live: torch.Tensor) -> None:
         n = idx.shape[0]
@@ -308,6 +298,10 @@ class DeepseekV41ForCausalLM(PlainDecoder):
     full-precision form instead, and the class attribute, when set to True or False, overrides the variable."""
 
     quantize: bool | None = None
+    # The runner puts a prefill chunk's padding rows at the chunk's first position, not 0 (engine/model_runner.py): a
+    # layer reads only the window behind a query and the compressed entries up to it, so at position 0 a padding row of
+    # a later chunk sees no key at all, and the device's answer for such a row (NaN on trn2) reached the live rows.
+    PAD_AT_CHUNK_START = True
 
     def __init__(
         self,
@@ -350,12 +344,9 @@ class DeepseekV41ForCausalLM(PlainDecoder):
             _KvSource(s, v.head_dim // v.ratio(s), v.index_head_dim // v.ratio(s)) for s in self.kv_sources
         ]
         self._ring_state = _StateRows((v.n_layers, v.window_size, v.head_dim), (max(1, len(self.r2)), 2, v.head_dim))
-        self._hist_state = (
-            _StateRows((1,), (v.engram_max_ngram_size - 1,))
-            if self.engram_layers and v.engram_max_ngram_size > 1
-            else None
-        )
-        self.ring = self.open_group = self.hist = None
+        self.ring = self.open_group = None
+        # the runner's host ids (engine/model_runner.py): the Engram hash, set at load (dsv41_engram.EngramHostIds)
+        self.host_ids = None
         self.defer_writes: bool | None = None  # None: the rule of `_run_layers`; True / False force a form (tests)
         self.quantize = _quantize_default() if type(self).quantize is None else type(self).quantize
         super().__init__(
@@ -374,7 +365,6 @@ class DeepseekV41ForCausalLM(PlainDecoder):
         )
         # the head is fp32 in the reference whatever the model dtype
         self.lm_head = nn.Parameter(torch.empty(self.vocab_rows, v.dim, dtype=torch.float32), requires_grad=False)
-        self.reset_engram_buffers()
 
     # -- the layers ---------------------------------------------------------------------------------
     def build_layer(self, i: int) -> nn.Module:
@@ -411,26 +401,31 @@ class DeepseekV41ForCausalLM(PlainDecoder):
         super().bind_kv_cache(k_caches, v_caches, page_size, fp8_max, max_rows, max_keys)
 
     def state_layers(self) -> list:
-        return [self._ring_state] + ([self._hist_state] if self._hist_state is not None else [])
+        return [self._ring_state]
 
     def bind_state(self, conv_states, rec_states) -> None:
         super().bind_state(conv_states, rec_states)
         self.ring, self.open_group = self._ring_state.conv_state, self._ring_state.rec_state
-        self.hist = None if self._hist_state is None else self._hist_state.rec_state
 
     # -- the hidden state ---------------------------------------------------------------------------
     def _norm(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         return A.rms_norm(x, w, self.cfg.rms_norm_eps)
 
-    def _hidden_in(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """[rows, dim] embeddings, then (with Engram layers) the compressed id of each token as DIGITS base-256
-        digits."""
-        e = self._embed(input_ids)
+    def _with_engram(self, e: torch.Tensor, ngram_ids: torch.Tensor | None) -> torch.Tensor:
+        """The hidden state a call's first graph hands the layers: the embeddings e [rows, dim], then (with Engram layers)
+        every Engram layer's lookup [rows, Engram width] of the host's ids, all-reduced once (dsv41_engram.lookup_rows):
+        the rows are bf16 values, exact in the model dtype."""
         if not self.engram_layers:
             return e
-        c = self.engram_token_map[input_ids]
-        d = torch.stack([(c // 256**k) % 256 for k in range(DIGITS)], dim=-1)
-        return torch.cat([e, d.to(e.dtype)], dim=-1)
+        if ngram_ids is None:
+            raise ValueError(
+                f"Engram layers {self.engram_layers} need ngram_ids: the host's hash of every row (host_ids)"
+            )
+        from .dsv41_engram import lookup_rows
+
+        engrams = [b.engram for b in self.layers if b.engram is not None]
+        rows = lookup_rows(engrams, ngram_ids, self._all_reduce if self.tp_size > 1 else None)
+        return torch.cat([e, rows.to(e.dtype)], dim=-1)
 
     def _head(self, h: torch.Tensor) -> torch.Tensor:
         return vocab_logits(
@@ -446,87 +441,46 @@ class DeepseekV41ForCausalLM(PlainDecoder):
         """The layers read the caches and the table: no attention bias is built."""
         return {None: (torch.zeros(1, device=block_table.device), block_table)}
 
-    # -- Engram -------------------------------------------------------------------------------------
-    def reset_engram_buffers(self, device=None) -> None:
-        """The hash's constant tables as non-persistent buffers built on the CPU (a meta-device build would leave them
-        empty), then moved to `device`: the compressed-token map (filled by `set_engram_token_map`), the multipliers,
-        the bucket primes and their offsets, the rows per rank. Without Engram layers there are none."""
-        if not self.engram_layers:
-            return
-        from .dsv41_engram import bucket_primes, hash_multipliers
+    # -- the graph entry points: PlainDecoder's, with the host's Engram ids (ngram_ids) reaching the first graph -------
+    def prep_decode(self, input_ids, positions, block_table, context_lens, board, read_slot,
+                    swa_table=None, swa_first=None, ngram_ids=None):
+        h, attn = super().prep_decode(input_ids, positions, block_table, context_lens, board, read_slot)
+        return self._with_engram(h, ngram_ids), attn
 
-        v = self.v
-        dev = device or "cpu"
-        cpu = {"device": "cpu"}  # explicit: under a meta-device context a bare torch.tensor would be a meta tensor
-        L, n, H = len(v.engram_layer_ids), v.engram_max_ngram_size, v.engram_n_heads
-        primes = torch.tensor(bucket_primes(v.engram_layer_ids, n, H, v.engram_vocab_size), dtype=torch.int64, **cpu)
-        flat = primes.reshape(L, -1)
-        offsets = torch.cat([torch.zeros(L, 1, dtype=torch.int64, **cpu), torch.cumsum(flat, 1)[:, :-1]], 1)
-        mult = torch.from_numpy(hash_multipliers(v.engram_layer_ids, n, v.engram_compressed_vocab_size)).to(**cpu)
-        per = torch.tensor([rows_per_rank(r, self.tp_size) for r in v.engram_num_embeddings], dtype=torch.int64, **cpu)
-        old = getattr(self, "engram_token_map", None)
-        keep = old is not None and old.device.type != "meta"
-        tm = old.cpu() if keep else torch.zeros(v.vocab_size, dtype=torch.int64, **cpu)
-        pad = self.engram_pad.cpu() if keep else torch.zeros((), dtype=torch.int64, **cpu)
-        for name, t in (
-            ("engram_primes", primes),
-            ("engram_offsets", offsets),
-            ("engram_mult", mult),
-            ("engram_per_rank", per),
-            ("engram_token_map", tm),
-            ("engram_pad", pad),
-        ):
-            self.register_buffer(name, t.to(dev), persistent=False)
+    def prep_prefill(self, input_ids, positions, block_table, swa_table=None, swa_first=None, ngram_ids=None):
+        h, attn = super().prep_prefill(input_ids, positions, block_table)
+        return self._with_engram(h, ngram_ids), attn
 
-    def set_engram_token_map(self, lookup: list[int]) -> None:
-        """The compressed id of every token (the tokenizer's, `compressed_token_map`), and the pad token's."""
-        v = self.v
-        tm = torch.zeros(v.vocab_size, dtype=torch.int64)
-        n = min(len(lookup), v.vocab_size)
-        tm[:n] = torch.tensor(lookup[:n], dtype=torch.int64)
-        dev = self.engram_token_map.device
-        self.engram_token_map = tm.to(dev)
-        self.engram_pad = torch.tensor(lookup[v.engram_pad_id], dtype=torch.int64).to(dev)
+    def forward_decode(self, input_ids, positions, block_table, context_lens, slot_mapping,
+                       temperature, top_p, top_k, min_p, noise, board, read_slot, write_slot,
+                       bitmask=None, penalties=None, swa_table=None, swa_first=None, state_slot=None,
+                       ngram_ids=None):
+        h, attn = self.prep_decode(input_ids, positions, block_table, context_lens, board, read_slot,
+                                   ngram_ids=ngram_ids)
+        h = self._run_layers(h, positions, slot_mapping, attn, state_slot)
+        return self.post_decode(h, temperature, top_p, top_k, min_p, noise, board, write_slot, bitmask, penalties)
 
-    def _engram_ids(self, h: torch.Tensor, caches: EngineCaches, step: A.Step):
-        """The ids of the Engram layers' lookups [n, T, L * 2 * cols] (dsv41_engram `split_ids`' layout), and the
-        history row's new contents after the step (and after the checkpoint's k rows): hash the n-grams ending at each
-        position from the compressed ids of the chunk and of the history row, as the reference's NgramHashState does."""
-        v = self.v
-        n, T = step.pos.shape
-        N, L = v.engram_max_ngram_size, len(v.engram_layer_ids)
-        d = h[:, v.dim : v.dim + DIGITS].float().round().long().view(n, T, DIGITS)
-        cids = d[..., 0] + 256 * d[..., 1] + 65536 * d[..., 2]  # [n, T]
-        hist = self.hist[caches.rows].round().long()  # [n, N - 1] oldest first
-        full = torch.cat([hist, cids], dim=1)  # position t's look-back s is full[:, N - 1 + t - s]
-        pos = step.pos
-        blocked = torch.zeros_like(pos, dtype=torch.bool)
-        toks = []
-        for s in range(N):
-            blocked = blocked | (pos < s)  # before the start of the sequence: the pad id
-            toks.append(torch.where(blocked, self.engram_pad, full[:, N - 1 - s : N - 1 - s + T]))
-        tokens = torch.stack(toks, dim=-1)  # [n, T, N]
-        prod = tokens.unsqueeze(2) * self.engram_mult  # [n, T, L, N]
-        rolling, outs = prod[..., 0], []
-        for i in range(1, N):  # after step i: the hash of the (i + 1)-gram, in its own prime-sized bucket range
-            rolling = torch.bitwise_xor(rolling, prod[..., i])
-            outs.append(rolling.unsqueeze(-1) % self.engram_primes[:, i - 1])
-        g = torch.cat(outs, dim=-1) + self.engram_offsets  # [n, T, L, cols] global rows
-        per = self.engram_per_rank.view(1, 1, L, 1)
-        shard = torch.div(g, per, rounding_mode="floor")
-        ids = torch.cat([shard, g - shard * per], dim=-1).reshape(n, T, -1)
-        # the history after the step: the last N - 1 of (history, live tokens); the live rows are a prefix
-        nlive = step.live.sum(-1)
+    def forward_prefill(self, input_ids, positions, block_table, slot_mapping, last_index,
+                        temperature, top_p, top_k, min_p, noise, board, write_slot,
+                        bitmask=None, penalties=None, swa_table=None, swa_first=None, plp_targets=None,
+                        state_slot=None, ngram_ids=None):
+        h, attn = self.prep_prefill(input_ids, positions, block_table, ngram_ids=ngram_ids)
+        h = self._run_layers(h, positions, slot_mapping, attn, state_slot)
+        return self.post_prefill(h, last_index, temperature, top_p, top_k, min_p, noise, board, write_slot,
+                                 bitmask, penalties, plp_targets)
 
-        def after(count):
-            at = count.unsqueeze(-1) + torch.arange(N - 1, device=h.device)
-            return full.gather(1, at).to(self.hist.dtype)
+    def prefill_logits(self, input_ids, positions, block_table, slot_mapping, state_slot=None,
+                       ngram_ids=None) -> torch.Tensor:
+        h, attn = self.prep_prefill(input_ids, positions, block_table, ngram_ids=ngram_ids)
+        return self._head(self._final(self._run_layers(h, positions, slot_mapping, attn, state_slot)))
 
-        caches.put_history(
-            after(nlive),
-            None if caches.ckpt is None else after(torch.minimum(nlive, caches.ckpt[1].expand_as(nlive))),
-        )
-        return ids
+    def decode_logits(self, input_ids, positions, block_table, context_lens, slot_mapping, state_slot=None,
+                      ngram_ids=None) -> torch.Tensor:
+        B = input_ids.shape[0]
+        board = torch.zeros(1, device=input_ids.device)
+        read = torch.full((B,), -1, dtype=torch.int64, device=input_ids.device)
+        h, attn = self.prep_decode(input_ids, positions, block_table, context_lens, board, read, ngram_ids=ngram_ids)
+        return self._head(self._final(self._run_layers(h, positions, slot_mapping, attn, state_slot)))
 
     # -- the layers' graph --------------------------------------------------------------------------
     def _run_layers(self, h, positions, slot_mapping, attn, state_slot=None):
@@ -541,12 +495,16 @@ class DeepseekV41ForCausalLM(PlainDecoder):
         step = A.Step(pos=positions.view(n_g, T), live=live, decode=table.dim() == 2)
         defer = self.defer_writes if self.defer_writes is not None else (n_g >= 2 or ckpt is not None)
         caches = EngineCaches(self, table.view(n_g, -1), srow, step, ckpt, defer)
-        ngram = self._engram_ids(h, caches, step) if self.engram_layers else None
+        erows = h[:, v.dim :]  # every Engram layer's lookup (_with_engram), layer j's at [j * width, (j + 1) * width)
         x = h[:, : v.dim].reshape(n_g, T, 1, v.dim).expand(-1, -1, v.hc_mult, -1).contiguous()
         shared = {"fresh": {}, "kv_source": self.kv_source, "index_owner": self.index_owner}
         pre_z = None
         for blk in self.layers:
-            x, pre_z = blk(x, pre_z, step, caches, shared, ngram)
+            rows = None
+            if blk.engram is not None:
+                w = blk.engram.width
+                rows = erows[:, blk.engram.index * w : (blk.engram.index + 1) * w].reshape(n_g, T, w)
+            x, pre_z = blk(x, pre_z, step, caches, shared, engram_rows=rows)
         caches.flush()
         return hc_collapse(x, self.layers[-1].pre_of(pre_z)).reshape(n_g * T, v.dim)
 
@@ -575,6 +533,13 @@ class DeepseekV41ForCausalLM(PlainDecoder):
     def forward_mixed(self, *a, **k):
         raise NotImplementedError("mixed batches for DeepSeek-V4.1")
 
+    def extra_compiler_args(self, kind: str, rows: int) -> tuple[str, ...]:
+        """-O1 on every graph, after the platform's -O2 (the order the device form was compiled in): at -O2 the bisection
+        selection's graph miscompiled on trn2, and a decode graph of 8 rows failed to compile (NCC_IBCG901). A prefill
+        graph also lifts the instruction limit: a 6-layer prefill graph passed neuronx-cc's 5M (NCC_ELUR015 at
+        5.39M)."""
+        return ("-O1", PREFILL_INSTRUCTION_LIMIT) if kind == "prefill" else ("-O1",)
+
     def reset_buffers(self, device=None) -> None:
         """Every non-persistent buffer rebuilt on the CPU and moved to `device`, after a meta-device build."""
         self.register_buffer(
@@ -587,7 +552,6 @@ class DeepseekV41ForCausalLM(PlainDecoder):
             blk.ffn.reset_buffers(device)
             if blk.engram is not None:
                 blk.engram.embed.reset_buffers(device)
-        self.reset_engram_buffers(device)
 
 
 # ------------------------------------------------------------------------------------------- loading
@@ -696,18 +660,21 @@ def load(
                 put(blk, "engram.embed.weight", f"{pre}engram.embed.weight", rows.weight, f"{pre}engram.embed.weight")
                 put(blk, "engram.embed.scale", f"{pre}engram.embed.scale", rows.scale, f"{pre}engram.embed.scale")
             finish(blk, pre)
+            if blk.engram is not None:  # its key and value products' weights, transposed here once, not in every graph
+                blk.engram.pretranspose(dtype)
     want = {"embed", "norm", "lm_head"} | {
         f"layers.{i}.{n}" for i, b in enumerate(model.layers) for n, _ in b.named_parameters()
     }
     missing = sorted(want - got)
     if missing:
         raise ValueError(f"{len(missing)} parameters not in the checkpoint, e.g. {missing[:4]}")
+    model.reset_buffers(device)
     if model.engram_layers:
-        model.reset_buffers(device)
-        lookup = _token_map(path, cfg.v41)
-        model.set_engram_token_map(lookup)
-    else:
-        model.reset_buffers(device)
+        from .dsv41_engram import EngramHasher, EngramHostIds
+
+        v = cfg.v41
+        hasher = EngramHasher(v, _token_map(path, v), v.engram_compressed_vocab_size)
+        model.host_ids = EngramHostIds(v, tp_size, hasher=hasher)
     return model.eval()
 
 

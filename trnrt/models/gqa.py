@@ -19,15 +19,49 @@ projection's result is a partial sum for the caller to all-reduce.
 The batch forms, told apart by the block table: decode table [B, P], bias [B, 1, 1, L], x [B, H] (B sequences, one
 token each); chunk table [P], bias [1, 1, C, L], x [C, H] (one sequence). bias is 0 for visible keys and -1e30 for
 masked ones.
+
+Head-dim-256 kernel routes (opt-in, each its own knob, read once when this module is first imported): with
+TRNRT_QWEN_ATTN256_PREFILL=1 the chunk form of a layer the kernel takes (prefill256_takes: on a device, head_dim 256, one KV
+head a rank, a bf16 cache) runs its attention as kernels/gqa_prefill256.py, which masks by position and reads the cache
+segment by segment; with TRNRT_QWEN_ATTN256_DECODE=1 the decode form (decode256_takes) runs as kernels/gqa_decode256.py,
+which reads the block-table cache directly. Neither needs the
+bias (models/qwen3_5.py then hands the layers a placeholder for it) or a gather of the rung. Both routes have run on
+a trn2 device (docs/RESULTS.md).
 """
 
 from __future__ import annotations
+
+import os
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from .config import AttnSpec
+
+# read once: the opt-in NKI routes of the head_dim-256 attention, prefill and decode apart (each gated on its own device run)
+ATTN256_PREFILL = os.environ.get("TRNRT_QWEN_ATTN256_PREFILL") == "1"
+ATTN256_DECODE = os.environ.get("TRNRT_QWEN_ATTN256_DECODE") == "1"
+
+
+def prefill256_takes(model, layer, device: torch.device, C: int) -> bool:
+    """Whether a chunk of C rows of this attention layer runs kernels/gqa_prefill256.py: the opt-in is set, the cache
+    is bf16 (model.dtype, and no fp8 scales: model.fp8_max None) and the kernel takes the shapes."""
+    if not ATTN256_PREFILL or getattr(model, "fp8_max", None) is not None or model.dtype != torch.bfloat16:
+        return False
+    from ..kernels import gqa_prefill256
+
+    return gqa_prefill256.takes(device, layer.spec.head_dim, layer.nkv, model.page_size, C)
+
+
+def decode256_takes(model, layer, device: torch.device, B: int, P: int) -> bool:
+    """Whether a decode step of B rows over P pages of this attention layer runs kernels/gqa_decode256.py: the opt-in is
+    set, the cache is bf16 (model.dtype, no fp8 scales) and the kernel takes the shapes."""
+    if not ATTN256_DECODE or getattr(model, "fp8_max", None) is not None or model.dtype != torch.bfloat16:
+        return False
+    from ..kernels import gqa_decode256
+
+    return gqa_decode256.takes(device, layer.spec.head_dim, layer.nkv, layer.nh, model.page_size, B, P)
 
 
 def kv_heads_per_rank(num_kv_heads: int, tp: int) -> int:
@@ -128,10 +162,23 @@ def attend(model, layer, x: torch.Tensor, positions: torch.Tensor, slot_mapping:
     q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
     model._store(layer.k_cache, slot_mapping, k)
     model._store(layer.v_cache, slot_mapping, v)
-    kc = model._load(layer.k_cache, table)  # [(B,) L, nkv, hd]
-    vc = model._load(layer.v_cache, table)
     G = nh // nkv
     scale = sp.scale if sp.scale is not None else hd**-0.5
+    if table.dim() == 1 and prefill256_takes(model, layer, x.device, T):  # the chunk through the kernel: q unscaled
+        from ..kernels import gqa_prefill256
+
+        o = gqa_prefill256.attend(q, layer.k_cache, layer.v_cache, table, positions[:1], model.page_size, scale)
+        o = o.reshape(T, nh * hd) * torch.sigmoid(gate)
+        return F.linear(o, layer.o)
+    if table.dim() == 2 and decode256_takes(model, layer, x.device, T, table.shape[1]):  # the step through the kernel
+        from ..kernels import gqa_decode256
+
+        o = gqa_decode256.attend(q, k[:, 0], v[:, 0], layer.k_cache, layer.v_cache, table, positions, model.page_size,
+                                 scale)
+        o = o.reshape(T, nh * hd) * torch.sigmoid(gate)
+        return F.linear(o, layer.o)
+    kc = model._load(layer.k_cache, table)  # [(B,) L, nkv, hd]
+    vc = model._load(layer.v_cache, table)
     if table.dim() == 1:  # chunk: one sequence, C query rows
         s = torch.einsum("chgd,lhd->hgcl", q.view(T, nkv, G, hd), kc).float() * scale + bias
         o = torch.einsum("hgcl,lhd->chgd", torch.softmax(s, dim=-1).to(x.dtype), vc)

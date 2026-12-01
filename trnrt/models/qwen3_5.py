@@ -168,6 +168,22 @@ class Qwen35ForCausalLM(PlainDecoder):
     def _norm(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         return gqa.zero_centred_norm(x, w, self.cfg.rms_norm_eps)
 
+    def _attn_inputs(self, vis_full, block_table, shape):
+        """A call whose attention layers take a head_dim-256 kernel (gqa.prefill256_takes for a prefill chunk,
+        gqa.decode256_takes for a decode step) reads no bias, so a [1, 1, 1, 1] placeholder replaces the fp32 one: for a
+        chunk [C, L], 4 GiB a rank at C 4096 over a 262,144-token context, which a trn2 core at tp 8 could not allocate
+        (18 Oct)."""
+        layer = next((l for l in self.layers if isinstance(l.spec, AttnSpec)), None)
+        if layer is not None:
+            dev = block_table.device
+            if block_table.dim() == 1:
+                takes = gqa.prefill256_takes(self, layer, dev, shape[-1])
+            else:
+                takes = gqa.decode256_takes(self, layer, dev, block_table.shape[0], block_table.shape[1])
+            if takes:
+                return {None: (torch.zeros((1, 1, 1, 1), device=dev), block_table)}
+        return super()._attn_inputs(vis_full, block_table, shape)
+
     def mixer(self, layer, x, positions, slot_mapping, table, bias, state_slot):
         if isinstance(layer.spec, LinearSpec):
             out = gdn.mix(self, layer, x, positions, slot_mapping, state_slot, chunk=table.dim() == 1)
@@ -201,3 +217,15 @@ def load_model(path: str, cfg: Qwen35Config, dtype: torch.dtype, device: torch.d
     (models/loader.py load_model's keyword arguments). Reads `model.language_model.*` of a composite checkpoint as the
     text-only names; the vision tower (`model.visual.*`) and the prediction head (`mtp.*`) are not read."""
     return load(Qwen35ForCausalLM, path, cfg, dtype, device, max_positions, _load_layer, **kw)
+
+
+def _extra_compiler_args(self, kind: str, rows: int) -> tuple[str, ...]:
+    """Qwen3.8-27B's decode graphs of 4 rows compile at -O1, in place of the platform's -O2 (engine/model_runner.py
+    cc_opts, CC_REPLACE_OPT): at -O2 neuronx-cc 2.27 failed on the 4-row decode graphs of the 512- and 1,024-page rungs
+    with an internal assertion in its SBUF allocator (walrus coloring_allocator sb_select.cpp:1251), and compiled both at
+    -O1. Every other graph keeps -O2. Assigned to the class at the file's end, so that adding it moved no traced line."""
+    return ("-O1",) if kind == "decode" and rows == 4 else ()
+
+
+Qwen35ForCausalLM.extra_compiler_args = _extra_compiler_args
+Qwen35ForCausalLM.CC_REPLACE_OPT = True

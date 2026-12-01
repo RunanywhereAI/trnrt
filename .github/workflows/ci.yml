@@ -33,7 +33,7 @@ jobs:
         with:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
-      - run: pip install pre-commit
+      - run: pip install --require-hashes -r requirements/ci-tools.txt
       - run: pre-commit run --all-files --show-diff-on-failure
 
   test:
@@ -49,14 +49,19 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: |
+            pyproject.toml
+            requirements/test.txt
+            requirements/ci-tools.txt
       - name: Install (CPU torch, the image's transformers and tokenizers)
         run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -e '.[test]' 'transformers==5.17.0' 'tokenizers==0.23.3'
+          # test.txt is hash-locked (requirements/README.md); the editable install
+          # adds only the package itself, from the checkout, and fetches nothing.
+          pip install --require-hashes -r requirements/test.txt
+          pip install --no-deps --no-build-isolation -e .
       - name: Type-check (mypy, host code)
         run: |
-          pip install 'mypy==2.4.1'
+          pip install --require-hashes -r requirements/ci-tools.txt
           mypy
       - name: Run the CPU suite
         run: pytest -q --durations=15
@@ -72,8 +77,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - run: pip install build twine
-      - run: python -m build
+      - run: pip install --require-hashes -r requirements/ci-tools.txt
+      - run: python -m build --no-isolation
       - run: twine check --strict dist/*
 
   docker-lint:

@@ -30,6 +30,9 @@ The graph returns ONE fp32 tensor per call, so a step is a single device-to-host
 
 A speculative verify (verify_sample) returns VERIFY_COLS columns per row instead: y, accept, r, then the raw logprobs of
 y, r and the draft, then the top N ids and logprobs.
+
+Prompt logprobs (score_rows): a prefill chunk scored row by row returns, after its sampled row, one row per chunk row in
+the same layout with the target's rank (1 = the argmax) in place of a token id and the target's logprob after it.
 """
 
 from __future__ import annotations
@@ -203,6 +206,18 @@ def sample_candidates(
     token_lp = tok - lse
     top_lp = vals[:, :N] - lse
     return torch.cat([token.unsqueeze(1), token_lp, idx[:, :N], top_lp], dim=1)
+
+
+def score_rows(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Raw scores of given tokens (prompt logprobs): logits [R, V] fp32, targets [R] int64. Returns [R, 2 + 2N]: the
+    target's rank (1 = the argmax; vLLM's rank, the count of strictly larger logits plus one), its logprob, then the
+    top-N ids and logprobs, sample()'s layout."""
+    N = NUM_TOP_LOGPROBS
+    lse = logsumexp_large(logits)
+    tgt = torch.gather(logits, 1, targets.unsqueeze(1))
+    rank = (logits > tgt).float().sum(dim=1, keepdim=True).to(logits.dtype) + torch.ones_like(tgt)
+    vals, idx = topk_large(logits, N)
+    return torch.cat([rank, tgt - lse, idx[:, :N].to(logits.dtype), vals[:, :N] - lse], dim=1)
 
 
 VERIFY_COLS = 6 + 2 * NUM_TOP_LOGPROBS

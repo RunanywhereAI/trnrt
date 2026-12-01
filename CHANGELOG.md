@@ -5,6 +5,88 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+The model families on Trainium2. Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash ran on a trn2.48xlarge for the first time,
+each with a build of its own (`--preset qwen38`, `glm53`, `dsv41`). Qwen3.8-27B is in preview: eight engines of 8 ranks
+a box, bf16, Neuron SDK 2.32, checked against an fp32 reference, with GSM8K, the needle and AgentX measured on the same
+serve. GLM-5.3 (at a 4,096-token context) and DeepSeek-V4.1-Flash (its first 4 layers) stay experimental. The conditions
+and checks behind each of these are in [docs/RESULTS.md](docs/RESULTS.md#the-model-families-on-trainium2), and what each
+status means in [docs/MODELS.md](docs/MODELS.md). GLM-5.3-Flash stays the supported model: on the code those runs used
+(pull request #63 before its review fixes), `tools/graph_equiv.py` finds every graph of its three builds equal to
+0.2.0's, with each rank's ordered cache keys identical. Every `pip install` in CI, the release workflow and the image
+that downloads packages reads a hash-locked file (the installs of the local checkout download nothing). The review fixes
+that followed those runs are in this release and have not run on a device: they change DeepSeek-V4.1-Flash's selection
+(its graphs move) and edit `trnrt/engine/sampler.py` and `trnrt/models/gqa.py` on the same lines. On this release's own
+commit, neither the comparison with 0.2.0 nor the device check (`docker/check_image.py --device`, the default build
+served on 32 ranks) has been run ([docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md#verification-status)). Rebuild the compile
+cache.
+
+### Fixed
+
+- The experimental families could not start on a NeuronCore under any build: `balanced` and `throughput` applied
+  GLM-5.3-Flash's device-only DSA routes to every model, and `latency` turned on MTP, which the families' decoder
+  refuses. Each family now has its own build, and a model runs only its own builds on a NeuronCore (the refusal names
+  the build it needs).
+- `trnrt serve` started engine i on logical core i x 32, its own `--tp` default, whatever the build's tensor-parallel
+  degree: with an 8-rank build the second engine ran on cores 32-39 and the third was refused. Engines now start at i x
+  the build's degree.
+- GLM-5.3:
+  - its router asked for an unsorted top-k, which XLA lowers to a full sort that neuronx-cc refuses on trn2
+    (NCC_EVRF029); the router's top-ks are sorted, NaN and -inf rows rank last and the expert ids are clamped;
+  - its rope rows are stored evens first and rotated as contiguous halves, with no strided slice of the head axis;
+  - its replicated latent and indexer projections are dequantized once at load, not in every graph;
+  - its indexer selects through the exact NKI selection kernel on a NeuronCore (`kernels/dsa_topk.py`), and refuses a
+    row the kernel does not hold: the counting bisection took over 25 minutes to compile in a 4-layer decode graph;
+  - its build prefills in chunks of at most 1,024 rows: a 4,096-row chunk's per-head index scores made its graphs too
+    large for a NeuronCore's HBM.
+- DeepSeek-V4.1-Flash: its Engram key and value weights are transposed on the host (a Neuron device tensor refuses
+  `.contiguous()` of a transposed slice), and its build runs the experts on the XLA path, the only one its port has. Its
+  indexer reads a NaN score at the top-k form's floor before the bisection selection, which otherwise picked the wrong
+  entries of a long row holding one, or none, and the bisection keeps a collapsed interval's end, as GLM-5.3-Flash's
+  does: just above the smallest normal float it selected more than k.
+- Prompt logprobs on a model that cannot score them (GLM-5.3-Flash, DeepSeek-V4.1-Flash), beside a token mask or
+  penalties, or with more than 20 alternatives are refused when the request is added (a 400) instead of failing in the
+  prefill.
+- Qwen3.8-27B's head_dim-256 attention routes are taken only by a bf16 model: a float32 run with their variables set
+  handed a float32 cache to bf16-only kernels.
+- Qwen3.8-27B: the vocabulary head's logits were bf16, which rounded near-tied logits into exact ties; greedy agreement
+  with an fp32 reference over 512 tokens (64 layers, 8 in flight) went from 0.926 to 0.998 with an fp32 head.
+- CI and the image install nothing unpinned (issue #35): every `pip install` in `ci.yml`, `release.yml`
+  and `docker/Dockerfile` that downloads packages reads a hash-locked file under `requirements/` with
+  `--require-hashes`, and the package builds run with `--no-isolation` so the setuptools backend comes from
+  the same locked file. The two installs of the local checkout (`pip install -e .` in `ci.yml`,
+  `pip install /opt/trnrt` in the Dockerfile) download nothing. The image's base was already pinned by digest.
+
+### Added
+
+- Builds: `qwen38` (Qwen3.8-27B: 8 engines of 8 ranks, 262,144-token context, its device kernels), `glm53` (GLM-5.3:
+  one engine of 64 ranks, expert-parallel experts, FP8 KV, 4,096 tokens) and `dsv41` (DeepSeek-V4.1-Flash: one engine of
+  64 ranks, 4,096 tokens, without the released activation roundings), in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+- Qwen3.8-27B's device kernels, each on in `qwen38` and behind its own variable: Gated DeltaNet decode
+  (`TRNRT_QWEN_GDN_DECODE_KERNEL`), head_dim-256 attention for prefill and decode (`TRNRT_QWEN_ATTN256_PREFILL`,
+  `TRNRT_QWEN_ATTN256_DECODE`). At 8 rows and a 4,096-token rung they halved the decode step (52.95 to 25.45 ms, device
+  time, bf16, Neuron SDK 2.32, [docs/MODELS.md](docs/MODELS.md#on-trainium2)), a bucket the `qwen38` build does not
+  serve yet.
+- For the families: an fp32-output vocabulary head (`TRNRT_FP32_HEAD`) and sampling on each rank's vocabulary shard
+  (`TRNRT_VP_SAMPLER`), both on in `qwen38` and `glm53`; prompt logprobs (`plp_targets`) for the families' decoder.
+- A model may add neuronx-cc arguments per graph, by graph kind and rows (`extra_compiler_args(kind, rows)`), and with
+  `CC_REPLACE_OPT` give its own optimization level in place of the platform's `-O2`. None by default: a model that
+  gives none compiles with the platform's arguments, as before. GLM-5.3 compiles every graph at `-O1`; Qwen3.8-27B its
+  4-row decode graphs.
+- A model may have the host compute per-token ids for every call (`host_ids`), passed as the graphs' `ngram_ids`; the
+  engine steps such a model without overlap.
+- `tools/check_mixed.py`: `--text-file`, `--score` and `--compare-plp` (decode against the prefill's teacher-forced
+  logprobs, per page rung), and `TRNRT_DUMP_STATE` / `--compare-state` for the recurrent state.
+
+### Changed
+
+- DeepSeek-V4.1-Flash takes the forms its device bring-up needs ([docs/MODELS.md](docs/MODELS.md)): prefill padding rows
+  at the chunk's first position, Engram ids hashed on the host and its key and value as two products, the indexer's
+  selection by bisection with short rows taking their reachable entries, `-O1` on every graph and a 30M instruction
+  limit on prefill graphs, a one-hot vocabulary head, the mHC sums one stream at a time above 512 rows, and one plain
+  `index_copy_` per tensor for the deferred cache writes. Its graphs and compile keys change.
+
 ## [0.3.0] - 2026-11-30
 
 Three experimental model families next to GLM-5.3-Flash (Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash), the recipe

@@ -371,15 +371,27 @@ def gate_apply(
     k_weight: torch.Tensor,
     eps: float,
     quantize: bool = False,
+    wk_t: torch.Tensor | None = None,
+    wv_t: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The streams after Engram: h [..., hc, dim] -> h + gate * value, in h's dtype. emb [..., cols * D]: the
-    all-reduced lookup; wkv [(hc + 1) * dim, cols * D]."""
+    all-reduced lookup; wkv [(hc + 1) * dim, cols * D], or, when given, (wk_t, wv_t): its key rows and its value rows,
+    each transposed on the host (Engram.pretranspose), as two products and no split of one. Splitting the one
+    [..., (hc + 1) * dim] product into key and value lowered, on a Neuron device, to slices of its FLATTENED rows: right
+    for row 0 and wrong for every other row; and `F.linear` on `wkv` transposed the whole weight in the graph on every
+    call."""
     hc, dim = h.shape[-2:]
-    emb = emb.to(wkv.dtype)
-    if quantize:  # the input of the FP8 `wkv` is rounded through FP8 in blocks of 32 (dsv41_quant)
-        emb = fp8_roundtrip(emb)
-    kv = F.linear(emb, wkv)
-    key, value = kv.split([hc * dim, dim], dim=-1)
+    if wk_t is not None and wv_t is not None:
+        e = emb.to(wk_t.dtype)
+        if quantize:  # the input of the FP8 `wkv` is rounded through FP8 in blocks of 32 (dsv41_quant)
+            e = fp8_roundtrip(e)
+        key, value = e @ wk_t, e @ wv_t
+    else:
+        emb = emb.to(wkv.dtype)
+        if quantize:  # the input of the FP8 `wkv` is rounded through FP8 in blocks of 32 (dsv41_quant)
+            emb = fp8_roundtrip(emb)
+        kv = F.linear(emb, wkv)
+        key, value = kv.split([hc * dim, dim], dim=-1)
     key = key.float().unflatten(-1, (hc, dim))
     hf = h.float()
     gate = engram_gate(hf, key, q_weight.float() * k_weight.float(), eps)
@@ -496,6 +508,20 @@ class Engram(nn.Module):
         self.wkv = nn.Linear(self.cols * spec.engram_head_dim, self.dim * (self.hc + 1), bias=False)
         self.q_weight = nn.Parameter(torch.ones(self.hc, self.dim))
         self.k_weight = nn.Parameter(torch.ones(self.hc, self.dim))
+        self.register_buffer("wk_t", None, persistent=False)  # pretranspose's
+        self.register_buffer("wv_t", None, persistent=False)
+
+    def pretranspose(self, dtype: torch.dtype) -> None:
+        """wkv's key rows and value rows, each transposed and contiguous in `dtype` (wk_t [cols * D, hc * dim], wv_t
+        [cols * D, dim]), as the buffers the gate's two products read (gate_apply), and wkv's own weight emptied, so HBM
+        holds one copy. Done once on the host after the weight is filled, never in a graph: there the split of the one
+        product lowered wrong on a Neuron device (gate_apply), and the transpose of the whole weight on every call (300
+        MiB at the released size) made one graph take hours to compile."""
+        w = self.wkv.weight.detach()
+        n = self.hc * self.dim
+        self.wk_t = w[:n].cpu().t().contiguous().to(w.device, dtype)  # on the host: a Neuron device tensor refuses .contiguous()
+        self.wv_t = w[n:].cpu().t().contiguous().to(w.device, dtype)  # of a transposed slice ("Expected self.is_contiguous()")
+        self.wkv.weight = nn.Parameter(w.new_empty(0, dtype=dtype), requires_grad=False)
 
     @property
     def width(self) -> int:
@@ -514,7 +540,9 @@ class Engram(nn.Module):
 
     def add_lookup(self, h: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
         """h [..., hc, dim], rows [..., width] (lookup's output) -> the streams after Engram."""
-        return gate_apply(h, rows, self.wkv.weight, self.q_weight, self.k_weight, self.eps, self.quantize)
+        return gate_apply(
+            h, rows, self.wkv.weight, self.q_weight, self.k_weight, self.eps, self.quantize, self.wk_t, self.wv_t
+        )
 
     def forward(self, h: torch.Tensor, ngram_ids: torch.Tensor) -> torch.Tensor:
         return self.add_lookup(h, self.lookup(ngram_ids))

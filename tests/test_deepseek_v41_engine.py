@@ -8,18 +8,19 @@ size 4, 128 pages, 3 seats, prefill chunks of at most 8 tokens. The reference is
 same files. Tolerances: 1e-4 relative on logits (agreement is about 1e-6), and greedy tokens equal token for token.
 
 - the config parses, the dispatch builds the adapter, and the cache hooks are the documented ones;
-- chunked prefill (odd chunks, padded rows) and batched decode give the reference's logits, with Engram ids computed in the
-  graph equal to the reference's stateful hash across chunk boundaries, decode and a state restore;
-- the state rows hold the reference's window ring, open compressor group and Engram history, and a copied row reproduces a
-  decode step;
-- greedy generation through LLMEngine on several prompts of odd lengths at once (chunked prefill, batched decode, overlap
-  scheduling) equals greedy on the reference; two requests together equal each alone;
+- chunked prefill (odd chunks, padded rows) and batched decode give the reference's logits, with the Engram ids the runner
+  hashes on the host equal to the reference's stateful hash across chunk boundaries, batched decode and a prefix hit;
+- the state rows hold the reference's window ring and open compressor group, and a copied row reproduces a decode step;
+- greedy generation through LLMEngine on several prompts of odd lengths at once (chunked prefill, batched decode, stepped
+  without overlap since the Engram ids read every input token) equals greedy on the reference; two requests together
+  equal each alone;
 - a prefix hit across an odd compression boundary, and a resume from a checkpoint written inside a prefill chunk, generate
   what a cold engine does; at tp=2 as well.
 """
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 
@@ -114,11 +115,9 @@ def test_the_config_and_the_dispatch_build_the_adapter(tiny):
         ((1, v.head_dim // 2), (1, v.index_head_dim // 2)),
         ((1, v.head_dim), (1, v.index_head_dim)),
     ]
-    # ... and the window ring + open groups, then the Engram history, as state rows
-    assert model.state_shapes() == [
-        ((6, v.window_size, v.head_dim), (1, 2, v.head_dim)),
-        ((1,), (v.engram_max_ngram_size - 1,)),
-    ]
+    # ... and the window ring + open groups as state rows (the Engram ids are the host's: no history row)
+    assert model.state_shapes() == [((6, v.window_size, v.head_dim), (1, 2, v.head_dim))]
+    assert model.host_ids.width == 2 * 2 * (v.engram_max_ngram_size - 1) * v.engram_n_heads  # 2 layers x (shard, local)
     assert cfg.kv_bytes_per_token(torch.float32) == sum(
         (k[1] + v_[1]) * 4 for k, v_ in model.kv_shapes()
     )  # the engine's pool sizing is the layers' real widths
@@ -160,6 +159,11 @@ def test_every_parameter_is_filled_from_the_files(tiny):
         for n, p in blk.named_parameters():
             if ".experts." in n:
                 continue
+            if n == "engram.wkv.weight":  # held as its key and value rows, transposed at load (Engram.pretranspose)
+                assert p.numel() == 0
+                got = torch.cat([blk.engram.wk_t, blk.engram.wv_t], 1).t()
+                assert torch.equal(got, state[f"layers.{i}.{n}"].to(got.dtype)), f"layers.{i}.{n}"
+                continue
             want = state[f"layers.{i}.{n}"]
             got = p.data if p.dtype == torch.uint8 else p.data.to(want.dtype)  # the Engram tables stay raw bytes
             assert torch.equal(got, want.view(torch.uint8) if p.dtype == torch.uint8 else want), f"layers.{i}.{n}"
@@ -168,7 +172,7 @@ def test_every_parameter_is_filled_from_the_files(tiny):
                 assert torch.equal(
                     blk.ffn.experts[j].get_parameter(f"{w}.weight"), state[f"layers.{i}.ffn.experts.{j}.{w}.weight"]
                 )
-    assert (model.engram_token_map[:512] == torch.arange(512) % 300).all()  # the tokenizer's compressed ids
+    assert (model.host_ids.hasher.token_map[:512] == np.arange(512) % 300).all()  # the tokenizer's compressed ids
 
 
 # ------------------------------------------------------------------------- logits through the runner's contract
@@ -203,13 +207,13 @@ def test_a_padded_chunk_leaves_the_same_state_as_an_unpadded_one(tiny):
     assert rel(lb, la) < 1e-6
     for pa, pb in zip(a.conv + a.rec, b.conv + b.rec, strict=True):
         torch.testing.assert_close(pa[1], pb[1], rtol=1e-5, atol=1e-5)  # float noise of 32 rows against 13
-    assert not a.conv[0][2].any() and not a.rec[1][2].any()  # an unused row is untouched
+    assert not a.conv[0][2].any() and not a.rec[0][2].any()  # an unused row is untouched
 
 
-def test_the_state_rows_hold_the_references_ring_open_group_and_history(tiny):
+def test_the_state_rows_hold_the_references_ring_and_open_group(tiny):
     """After an odd-length prefill and then decode steps, row 1 of the pools equals what the released model keeps: each
-    layer's window ring (slot = position mod 16), the open group's kv and score of the last token of ratio-2 source 1, and
-    the compressed ids of the last three tokens (Engram's history). 29 tokens, then 3 decode steps; 1e-5 relative."""
+    layer's window ring (slot = position mod 16) and the open group's kv and score of the last token of ratio-2 source
+    1. 29 tokens, then 3 decode steps; 1e-5 relative."""
     path, state, _ = tiny
     h = Harness(load(path), page_size=4, num_pages=64, seqs=1)
     ref = U.reference(state)
@@ -223,14 +227,12 @@ def test_the_state_rows_hold_the_references_ring_open_group_and_history(tiny):
         ids.append(t)
         RH.logits(ref, torch.tensor([[t]]), pos)
         h.decode([t], [pos])
-        ring, (op,), hist = h.conv[0][1], h.rec[0][1], h.rec[1][1]
+        ring, (op,) = h.conv[0][1], h.rec[0][1]
         for i, layer in enumerate(ref.layers):
             want = layer.attn.window_kv_cache[0]
             assert rel(want, ring[i]) < 1e-5, f"ring of layer {i} after position {pos}"
         comp = ref.layers[1].attn.compressor
         assert rel(comp.kv_state[0, pos % 2], op[0]) < 1e-5 and rel(comp.score_state[0, pos % 2], op[1]) < 1e-5
-        want_hist = [float(ref.engram_hash.token_map[t_]) for t_ in ids[-3:]]
-        assert hist.tolist() == want_hist, (pos, hist.tolist(), want_hist)
 
 
 def test_a_copied_row_reproduces_a_decode_step(tiny):
@@ -268,10 +270,10 @@ def test_a_checkpoint_inside_a_chunk_resumes_exactly_at_any_row(tiny, k):
     assert rel(want[k:], h.prefill(ids[k:], start=k, seq=0, row=2, bucket=24)) < TOL
 
 
-@pytest.mark.parametrize("part", ["window ring", "open group", "Engram history"])
+@pytest.mark.parametrize("part", ["window ring", "open group"])
 def test_the_checkpoint_comparison_catches_a_part_left_out(tiny, part, monkeypatch):
-    """The comparison above is sensitive to each of the three parts of a checkpoint row: with the ring, the open group or the
-    history missing from the checkpoint row, the resumed logits are far off (more than 10 x the tolerance)."""
+    """The comparison above is sensitive to each of the two parts of a checkpoint row: with the ring or the open group
+    missing from the checkpoint row, the resumed logits are far off (more than 10 x the tolerance)."""
     from trnrt.models import dsv41_engine as E
 
     path, state, _ = tiny
@@ -291,10 +293,7 @@ def test_the_checkpoint_comparison_catches_a_part_left_out(tiny, part, monkeypat
         def spoilt(self):
             flush(self)
             if self.ckpt is not None:
-                if part == "open group":
-                    self.m.open_group[self.ckpt[0]] = 123.0
-                else:
-                    self.m.hist[self.ckpt[0]] = 0
+                self.m.open_group[self.ckpt[0]] = 123.0
 
         monkeypatch.setattr(E.EngineCaches, "flush", spoilt)
     h = Harness(load(path), page_size=4, num_pages=64, seqs=2, ckpt_rows=2)
@@ -325,58 +324,45 @@ def test_what_the_adapter_cannot_serve_is_refused(tiny, tmp_path):
         load(str(bad))
 
 
-def test_engram_ids_in_the_graph_equal_the_references_stateful_hash(tiny, monkeypatch):
-    """The n-gram hash computed in the graph from the compressed ids of the chunk and of the history row, for odd chunks, decode
-    steps and a restore of the state after 12 tokens onto another row (a prefix-cache resume), equals the released
-    NgramHashState's rows for the same sequence, bitwise."""
-    from trnrt.models import dsv41_engine
+def test_the_runners_engram_ids_equal_the_references_stateful_hash(tiny, monkeypatch):
+    """The ids the runner hashes on the host for every call (ModelRunner._with_ngram), through the engine: odd prefill
+    chunks of a 19-token prompt in 8-row buckets (padding rows), two requests decoding together, and a second request
+    that resumes the first's cached prefix. Each call's rows, mapped back to global table rows, equal the released
+    NgramHashState's for that sequence bitwise, and padding rows are zeros."""
+    from trnrt.engine.model_runner import ModelRunner
 
-    path, state, args = tiny
+    path, _, args = tiny
     seen = []
-    real = dsv41_engine.DeepseekV41ForCausalLM._engram_ids
+    real = ModelRunner._with_ngram
 
-    def spy(self, h, caches, step):
-        out = real(self, h, caches, step)
-        seen.append((step.pos.clone(), step.live.clone(), out.clone()))
+    def spy(self, name, a, spans, n):
+        out = real(self, name, a, spans, n)
+        seen.append((name, [(list(t), s, e) for t, s, e in spans], out[-1].copy()))
         return out
 
-    monkeypatch.setattr(dsv41_engine.DeepseekV41ForCausalLM, "_engram_ids", spy)
-    model = load(path)
-    h = Harness(model, page_size=4, num_pages=64, seqs=2, ckpt_rows=2)  # rows: scratch, seats 1-2, checkpoints 3-4
-    ids = prompts((24,), 7)[0]
-    ref = U.reference(state)
-    layout = RH.load().engram.EngramLayout.from_args(args)
+    monkeypatch.setattr(ModelRunner, "_with_ngram", spy)
+    eng = engine(path, prefill_token_buckets=(8,))
+    sp = SamplingParams(temperature=0.0, max_new_tokens=5, ignore_eos=True)
+    a, b = prompts((19, 13), 7)
+    first, _ = eng.generate([a, b], sp)
+    (hit,) = eng.generate([a + first.output_ids + [7, 9, 11]], sp)
+    assert hit.num_cached_tokens > 0
     with RH._synthetic_token_map():
-        hasher = RH.load().engram.NgramHashState(args, layout, None)
-    want = hasher(torch.tensor([ids]), 0)[0]  # [24, layers, cols] global rows (stateful, one call: the reference's)
-    del ref
-
-    def global_rows(out, pos, live):
-        """The graph's (shard | local) ids [1, T, L * 2 * cols] -> global rows [T, L, cols], at the live positions."""
-        v = model.v
-        L, cols = len(v.engram_layer_ids), (v.engram_max_ngram_size - 1) * v.engram_n_heads
-        x = out.view(-1, L, 2, cols)
-        per = model.engram_per_rank.view(1, L, 1)
-        return (x[:, :, 0] * per + x[:, :, 1])[live.view(-1)], pos.view(-1)[live.view(-1)]
-
-    def check(a, b):
-        pos, live, out = seen[-1]
-        rows, pos = global_rows(out, pos, live)
-        assert pos.tolist() == list(range(a, b))
-        assert torch.equal(rows, want[a:b]), (a, b)
-
-    for a in range(0, 12, 5):  # chunks (5, 5, 2): odd boundaries; the checkpoint after 12 tokens
-        b = min(a + 5, 12)
-        h.prefill(ids[a:b], start=a, seq=0, bucket=8, ckpt=(b - a, 3) if b == 12 else None)
-        check(a, b)
-    h.prefill(ids[12:19], start=12, seq=0, bucket=8)
-    check(12, 19)
-    for t in range(19, 22):  # decode steps
-        h.decode([ids[t]], [t], seqs=[0], rows=[1])
-        check(t, t + 1)
-    h.copy_state(3, 2)  # the state after 12 tokens, restored onto another row: the sequence resumes from 12
-    h.prefill(ids[12:24], start=12, seq=0, row=2, bucket=16)
-    check(12, 24)
+        hasher = RH.load().engram.NgramHashState
+        layout = RH.load().engram.EngramLayout.from_args(args)
+    per = np.asarray(eng.runner.host_ids.per_rank).reshape(1, -1, 1)
+    L, cols = len(args.engram_layer_ids), (args.engram_max_ngram_size - 1) * args.engram_n_heads
+    calls = [c for c in seen if c[1]]  # warmup's calls name no span
+    assert {c[0] for c in calls} == {"prefill", "decode"} and any(len(c[1]) == 2 for c in calls)
+    for _, spans, out in calls:
+        o = 0
+        for toks, s, e in spans:
+            with RH._synthetic_token_map():
+                want = hasher(args, layout, None)(torch.tensor([toks[:e]]), 0)[0][s:e].numpy()
+            x = out[o : o + e - s].reshape(-1, L, 2, cols)
+            assert np.array_equal(x[:, :, 0] * per + x[:, :, 1], want), (s, e)
+            o += e - s
+        assert not out[o:].any()  # padding rows
 
 
 # ------------------------------------------------------------------------------------------ deferred writes
@@ -424,8 +410,11 @@ def test_deferred_writes_leave_the_caches_bit_equal_to_the_immediate_form(tiny):
         for b in range(2):
             table[b, : len(h.pages(b)[:8])] = torch.tensor(h.pages(b)[:8])
         slot = torch.stack([h._slots(b, pos[b : b + 1])[0] for b in range(2)] + [torch.tensor(1)])
+        ngram = h.ngram([(0, cur[0], [3]), (1, cur[1], [4])], 3)  # the padded row's ids are zeros
         with torch.no_grad():
-            yield h.model.decode_logits(torch.tensor([3, 4, 0]), pos, table, pos + 1, slot, torch.tensor([1, 2, 0]))
+            yield h.model.decode_logits(
+                torch.tensor([3, 4, 0]), pos, table, pos + 1, slot, torch.tensor([1, 2, 0]), **ngram
+            )
 
     assert run_both(path, calls) == 6 + 9 + 1
 
@@ -455,7 +444,7 @@ def test_the_deferred_form_is_taken_for_n_rows_and_prefill_and_groups_by_string_
     assert flags == [True, True, True, False, True], flags
     tags = seen[0][1]
     assert all(isinstance(t, str) for _, ts in seen for t in ts)
-    assert sorted(tags) == ["comp:1", "comp:3", "hist", "index_k:1", "index_k:3", "open", "ring"], tags
+    assert sorted(tags) == ["comp:1", "comp:3", "index_k:1", "index_k:3", "open", "ring"], tags
     assert seen[3][1] == []  # B = 1 decode queued nothing
 
 
@@ -487,8 +476,8 @@ def test_engine_greedy_equals_the_reference(tiny):
 
 def test_the_engines_state_pool_rows_hold_the_references_state(tiny):
     """Mid-generation, the request's row of the ENGINE's state pools (allocated and bound by the runner, written by chunked
-    prefill and overlapped decode) holds what the released model keeps after the same tokens: each layer's window ring, the
-    open group of the ratio-2 source and the Engram history. 19-token prompt, 24 positions computed; 1e-5 relative."""
+    prefill and decode) holds what the released model keeps after the same tokens: each layer's window ring and the open
+    group of the ratio-2 source. 19-token prompt, 24 positions computed; 1e-5 relative."""
     path, state, _ = tiny
     eng = engine(path)
     p = prompts((19,), 21)[0]
@@ -506,7 +495,6 @@ def test_the_engines_state_pool_rows_hold_the_references_state(tiny):
     for i, layer in enumerate(ref.layers):
         assert rel(layer.attn.window_kv_cache[0], pool.conv[0][row][i]) < 1e-5, f"ring of layer {i}"
     assert rel(ref.layers[1].attn.compressor.kv_state[0, (n - 1) % 2], pool.rec[0][row][0, 0]) < 1e-5
-    assert pool.rec[1][row].tolist() == [float(ref.engram_hash.token_map[t]) for t in ids[-3:]]
 
 
 def test_two_requests_decoding_together_equal_each_alone(tiny):
@@ -615,6 +603,8 @@ def test_a_dead_compressed_write_stays_in_the_null_page_even_at_page_size_one():
 
 
 def staged_caches(target):
+    """Three queued writes of one tensor, a destination named more than once only with equal values (the flush's
+    invariant: EngineCaches.flush)."""
     import types
 
     from trnrt.models import dsv41_engine as E
@@ -624,15 +614,14 @@ def staged_caches(target):
     c = E.EngineCaches(m, torch.zeros(1, 1, dtype=torch.long), torch.zeros(1, dtype=torch.long), step, defer=True)
     dev = target.device
     c._stage("t", target, torch.tensor([1, 4, 2], device=dev), torch.tensor([[1.0, 1], [4, 4], [2, 2]], device=dev))
-    c._stage("t", target, torch.tensor([2, 1, 5], device=dev), torch.tensor([[20.0, 20], [10, 10], [5, 5]], device=dev))
-    c._stage("t", target, torch.tensor([1], device=dev), torch.tensor([[11.0, 11]], device=dev))  # a third write of 1
+    c._stage("t", target, torch.tensor([2, 0, 5], device=dev), torch.tensor([[2.0, 2], [7, 7], [5, 5]], device=dev))
+    c._stage("t", target, torch.tensor([1], device=dev), torch.tensor([[1.0, 1]], device=dev))  # a second write of 1
     return c
 
 
-def test_a_flush_gives_every_write_of_a_destination_the_last_value(monkeypatch):
-    """index_copy_ leaves a destination that appears twice in its index undefined: every queued row of a destination written
-    more than once carries the LAST queued value, so whichever lands, the later value does; all rows are kept (static
-    shapes)."""
+def test_a_flush_is_one_plain_index_copy_per_tensor_in_queue_order(monkeypatch):
+    """Every queued row of a tensor, concatenated in queue order, in ONE index_copy_: no row dropped (static shapes), no
+    reordering, no dedupe."""
     target = torch.zeros(6, 2)
     c = staged_caches(target)
     seen, real = [], torch.Tensor.index_copy_
@@ -644,10 +633,9 @@ def test_a_flush_gives_every_write_of_a_destination_the_last_value(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "index_copy_", spy)
     c.flush()
     ((index, source),) = seen
-    assert index.tolist() == [1, 4, 2, 2, 1, 5, 1] and not c._pending  # every row kept, in queue order
-    for dest, last in ((1, 11.0), (2, 20.0), (4, 4.0), (5, 5.0)):
-        assert (source[index == dest][:, 0] == last).all(), dest  # every copy of a destination carries its last value
-    assert target[:, 0].tolist() == [0.0, 11.0, 20.0, 0.0, 4.0, 5.0]
+    assert index.tolist() == [1, 4, 2, 2, 0, 5, 1] and not c._pending
+    assert source[:, 0].tolist() == [1.0, 4.0, 2.0, 2.0, 7.0, 5.0, 1.0]
+    assert target[:, 0].tolist() == [7.0, 1.0, 2.0, 0.0, 4.0, 5.0]
 
 
 def test_a_flush_has_static_shapes():
@@ -656,7 +644,7 @@ def test_a_flush_has_static_shapes():
     target = torch.zeros(6, 2)
     c = staged_caches(target)
     torch.compile(c.flush, backend="eager", fullgraph=True)()
-    assert target[:, 0].tolist() == [0.0, 11.0, 20.0, 0.0, 4.0, 5.0]
+    assert target[:, 0].tolist() == [7.0, 1.0, 2.0, 0.0, 4.0, 5.0]
 
 
 # ------------------------------------------------------------------------------------- released numerics

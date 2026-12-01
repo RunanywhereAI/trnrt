@@ -181,12 +181,13 @@ class GlmLayer(nn.Module):
         def p(*shape, dtype=dtype):
             return nn.Parameter(torch.empty(*shape, dtype=dtype), requires_grad=False)
 
-        def lin(name: str, n: int, k: int, module: str, experts: int | None = None):
+        def lin(name: str, n: int, k: int, module: str, experts: int | None = None, dense: bool = False):
             """A weight [(experts,) n, k]: FP8 with fp32 block scales [(experts,) n, ceil(k / bk)] when the model
-            keeps the checkpoint's FP8 and the module is quantized, else the model dtype."""
+            keeps the checkpoint's FP8 and the module is quantized, else the model dtype. dense: the model dtype
+            always, dequantized once at load (mla_rope.init_layer: the replicated latent and indexer projections)."""
             lead = () if experts is None else (experts,)
             bk = cfg.quant_expert_block if experts is not None else cfg.quant_block
-            if keep_fp8 and cfg.is_quantized(module, experts is not None):
+            if keep_fp8 and not dense and cfg.is_quantized(module, experts is not None):
                 setattr(self, name, nn.Parameter(torch.empty(*lead, n, k, dtype=FP8), requires_grad=False))
                 setattr(self, name + "_scale", p(*lead, n, -(-k // bk), dtype=torch.float32))
             else:
@@ -258,13 +259,25 @@ def route(cfg: GlmMoeDsaConfig, layer, x: torch.Tensor):
     the sum of a group's two best choice scores) and weighted by the uncorrected score, normalised over the k chosen
     and scaled by routed_scaling_factor (GlmMoeDsaTopkRouter.forward)."""
     scores = F.linear(x.float(), layer.router.float()).sigmoid()
-    choice = scores + layer.router_bias
     E, G = cfg.num_experts, cfg.n_group
-    group_scores = choice.view(-1, G, E // G).topk(2, dim=-1)[0].sum(dim=-1)
-    group_idx = torch.topk(group_scores, k=cfg.topk_group, dim=-1, sorted=False)[1]
-    group_mask = torch.zeros_like(group_scores).scatter_(1, group_idx, 1)
-    keep = group_mask.unsqueeze(-1).expand(-1, G, E // G).reshape(-1, E).bool()
-    ids = torch.topk(choice.masked_fill(~keep, float("-inf")), k=cfg.num_experts_per_tok, dim=-1, sorted=False)[1]
+    # A device top-k over NaN or -inf can return ids outside [0, E): a padded row's NaN scores would then fault the
+    # expert gather. So NaN and -inf become the lowest fp32 value (the dtype the top-k runs in), the masked groups
+    # take it too, and the ids are clamped. The constants are tensors of the scores' dtype: a Python float meeting a
+    # tensor in a traced graph can lower through f64, which neuronx-cc refuses. Rows with finite scores are unchanged.
+    # Every top-k here is sorted (torch's default): neuronx-cc lowers that to its TopK, and an unsorted one to a full
+    # sort of the row, which it refuses on trn2 (NCC_EVRF029, "Operation sort is not supported on trn2", over the
+    # router's [T, 256] row; GLM-5.3, SDK 2.32, neuronx-cc 2.27).
+    lo = scores.new_full((), torch.finfo(scores.dtype).min)
+    choice = scores + layer.router_bias
+    choice = torch.where((choice != choice) | (choice < lo), lo, choice)  # NaN != NaN; -inf < lowest finite
+    if G > 1:  # group-limited routing; with one group (GLM-5.3: n_group 1) every expert is in it, so no group step
+        group_scores = choice.view(-1, G, E // G).topk(2, dim=-1)[0].sum(dim=-1)
+        group_idx = torch.topk(group_scores, k=cfg.topk_group, dim=-1)[1].clamp(0, G - 1)
+        group_mask = torch.zeros_like(group_scores).scatter_(1, group_idx, 1)
+        keep = group_mask.unsqueeze(-1).expand(-1, G, E // G).reshape(-1, E).bool()
+        choice = torch.where(keep, choice, lo)
+    ids = torch.topk(choice, k=cfg.num_experts_per_tok, dim=-1)[1]
+    ids = ids.clamp(0, E - 1)
     w = scores.gather(1, ids)
     if cfg.norm_topk_prob:
         w = w / (w.sum(dim=-1, keepdim=True) + 1e-20)
@@ -276,6 +289,15 @@ class GlmMoeDsaForCausalLM(plain.PlainDecoder):
 
     def build_layer(self, i: int) -> nn.Module:
         return GlmLayer(self.cfg, i, self.dtype, self.tp_size, self.keep_fp8)
+
+    # Every graph at -O1, in place of the platform's -O2 (engine/model_runner.py cc_opts). On trn2 (neuronx-cc 2.27) at -O2
+    # a 1,024-row prefill piece with the expert-parallel MoE kernel failed to compile (NCC_IGCA103), decode pieces of two
+    # or more rows hit NCC_ILSR902, and a 4,096-row prefill shape took about 2 hours against 15 minutes at -O1. The
+    # device checks of this build (the 4-layer comparison with the CPU and the whole-model run) were compiled at -O1.
+    CC_REPLACE_OPT = True
+
+    def extra_compiler_args(self, kind: str, rows: int) -> tuple[str, ...]:
+        return ("-O1",)
 
     def bind_scratch(self, max_rows: int, max_keys: int | None) -> None:
         """IndexShare's selection scratch [max_rows, index_topk] int32, shared by the layers that write or read it."""

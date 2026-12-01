@@ -31,6 +31,11 @@ decay) instead of `chunk_scan`, with the same operands and padding masks; the in
 masked scan. Decode, the CPU and every other shape keep the torch path, and with the variable unset nothing changes.
 The kernel's arithmetic is checked on the host against `chunk_scan` (delta_rule.emulate); the route itself has not
 been run on a device.
+
+Decode kernel route (opt-in, checked on a trn2 device): with TRNRT_QWEN_GDN_DECODE_KERNEL=1 in the environment when this
+module is first imported, the decode form of a layer the kernel takes (on a device, 128-dim heads, the value heads a
+multiple of the key heads) runs the recurrence as one NKI kernel (kernels/gdn_decode.py), which reads q and k per key
+head (before the repeat_interleave below), reads and writes the state rows in place and returns the output.
 """
 
 from __future__ import annotations
@@ -49,6 +54,7 @@ NEG = -1e30  # log-decay of a masked (upper-triangular) pair: exp underflows to 
 INVERSE_BASE = 8  # diagonal blocks of _unit_lower_inverse inverted by repeated squaring
 KERNEL_UNIT_GROUP = 6  # the delta-rule kernel's unit group (delta_rule.chunk's `ug`)
 GDN_KERNEL = os.environ.get("TRNRT_QWEN_GDN_KERNEL") == "1"  # read once: the opt-in NKI route of the chunk forms
+GDN_DECODE_KERNEL = os.environ.get("TRNRT_QWEN_GDN_DECODE_KERNEL") == "1"  # read once: the opt-in route of the decode form
 
 
 def _part(n_total: int, rank: int, size: int) -> slice:
@@ -170,6 +176,22 @@ def kernel_takes(spec: LinearSpec, x: torch.Tensor) -> bool:
     """Whether the chunk and sequence forms of this layer run the NKI delta-rule kernel: the opt-in is set, x is on a
     device (not the CPU) and both head dims are 128."""
     return GDN_KERNEL and x.device.type != "cpu" and spec.head_k_dim == 128 and spec.head_v_dim == 128
+
+
+DECODE_KERNEL_MIN_ROWS = 2  # trn2, Qwen3.8-27B tp 8 decode captures [M]: at B 1 the kernel's GDN layer took 108.4 us
+#                             against the torch form's 93.2 (it splits rows over the two programs, so one row runs on one
+#                             program); at B 8, 152.0 against 182.9. B 1 keeps the torch form.
+
+
+def decode_kernel_takes(spec: LinearSpec, x: torch.Tensor, nk: int, nv: int) -> bool:
+    """Whether the decode form runs the NKI GDN decode kernel: the opt-in is set, the step has at least
+    DECODE_KERNEL_MIN_ROWS rows (x [B, hidden]), and kernels/gdn_decode.py takes the shapes (x on a device, 128-dim heads,
+    nv a multiple of nk and at most its MAX_H)."""
+    if not GDN_DECODE_KERNEL or x.shape[0] < DECODE_KERNEL_MIN_ROWS:
+        return False
+    from ..kernels import gdn_decode
+
+    return gdn_decode.takes(x, spec.head_k_dim, spec.head_v_dim, nk, nv)
 
 
 def _nki_chunk(q, k, v, g, beta, S):
@@ -326,11 +348,16 @@ def mix(model, layer, x: torch.Tensor, positions: torch.Tensor, slot_mapping: to
     q = q * dk**-0.5
     v = v.float()
     scan = _nki_chunk if kernel_takes(sp, x) else chunk_scan
+    q_key, k_key = q, k  # per key head: the decode kernel reads them so, not widened
     if nv != nk:  # each key head serves nv / nk consecutive value heads (repeat_interleave)
         q = q.unsqueeze(2).expand(T, nk, nv // nk, dk).reshape(T, nv, dk)
         k = k.unsqueeze(2).expand(T, nk, nv // nk, dk).reshape(T, nv, dk)
 
-    if form == "decode":
+    if form == "decode" and decode_kernel_takes(sp, x, nk, nv):
+        from ..kernels import gdn_decode
+
+        o = gdn_decode.decode_step(layer.rec_state, state_slot, keep.view(T), q_key, k_key, v, g, beta)
+    elif form == "decode":
         S = layer.rec_state[state_slot]
         S = torch.where(keep.view(T, 1, 1, 1), S, torch.zeros_like(S))
         o, S = recurrent_step(q, k, v, g, beta, S)

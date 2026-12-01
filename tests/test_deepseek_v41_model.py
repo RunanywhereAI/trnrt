@@ -558,15 +558,28 @@ def test_a_standalone_tp_block_holds_its_share_of_the_experts():
     assert M.Block(v, 1).ffn.width == v.moe_inter_dim
 
 
-def test_a_non_finite_local_logit_stays_in_its_own_column():
-    """Rank 1 of 2 with +inf among its logits: the logits of rank 0's columns in the same row stay finite (placed by a select,
-    not a multiply by 0, which is NaN against inf)."""
+def test_a_non_finite_local_logit_stays_in_its_own_row():
+    """Rank 1 of 2 with +inf among its logits: the shard is placed by a one-hot multiply (the form that ran right on
+    trn2), so the other shard's column at the same place in that row is 0 x inf = NaN; every other row is untouched,
+    its other shard's columns exact zeros."""
     w = torch.zeros(4, 3)
-    w[1, 0] = float("inf")  # logit 1 of this rank's 4 rows is inf for an input with x[0] > 0
-    x = torch.tensor([[1.0, 0.0, 0.0]])
+    w[1, 0], w[2, 1] = 1e30, 2.0  # row 0's logit 1 overflows to inf (1e30 x 1e30 in fp32); row 1's logits are finite
+    x = torch.tensor([[1e30, 0.0, 0.0], [0.0, 1.0, 0.0]])
     out = M.vocab_logits(w, x, torch.tensor(4), 4, 8, lambda t: t)  # this rank holds columns 4 .. 7
-    assert out.shape == (1, 8) and torch.isinf(out[0, 5]) and torch.isfinite(out[0, [0, 1, 2, 3, 4, 6, 7]]).all()
-    assert (out[0, :4] == 0).all()
+    assert out.shape == (2, 8) and torch.isinf(out[0, 5]) and torch.isnan(out[0, 1])
+    assert out[0, [0, 2, 3, 4, 6, 7]].tolist() == [0.0] * 6
+    assert (out[1, :4] == 0).all() and out[1, 4:].tolist() == [0.0, 0.0, 2.0, 0.0]
+
+
+def test_the_vocab_shard_is_placed_by_a_multiply_not_a_select():
+    """The traced head holds a multiply by the one-hot and no select: the select form, like the index copy before it,
+    is not the form measured on the device."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    w, x = torch.randn(4, 3), torch.randn(2, 3)
+    g = make_fx(lambda w, x, s: M.vocab_logits(w, x, s, 4, 8, lambda t: t))(w, x, torch.tensor(4))
+    ops = {str(n.target) for n in g.graph.nodes if n.op == "call_function"}
+    assert any(o.startswith("aten.mul") for o in ops) and not any(o.startswith("aten.where") for o in ops), ops
 
 
 def test_the_decoder_can_be_walked_with_module_apply():

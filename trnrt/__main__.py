@@ -21,6 +21,7 @@ contiguous free host memory for the runtime, and every rank able to run on its N
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import signal
@@ -144,6 +145,102 @@ PRESETS: dict[str, dict] = {
     },
 }
 PRESETS["throughput"] = {**PRESETS["balanced"], "decode_buckets": (16, 24), "kv_cache_gb": 5.25}
+# qwen38: Qwen3.8-27B (models/qwen3_5.py). Its tensor parallelism must divide both its 4 KV heads (of 24 query heads) and
+# its 16 Gated DeltaNet key heads, so at most 8: one engine per 8 logical NeuronCores, 8 engines a box (`serve --engines
+# 8`). The context is the model's own 262,144 tokens, the KV cache bf16 (16 KiB a token a rank). None of GLM-5.3-Flash's
+# kernel routes apply (QWEN_BUILD_FIELDS below). Decode buckets 1-8: eight engines carry a box's users at up to 8 each.
+PRESETS["qwen38"] = {
+    **_NO_SPEC,
+    "tp": 8,
+    "max_model_len": 262_144,
+    "page_size": 256,
+    "kv_cache_dtype": "auto",
+    "kv_cache_gb": 10.0,
+    "max_num_seqs": 16,
+    "max_running": 2,
+    # Decode buckets 1 and 2 only, at most 2 running a engine: on trn2 (neuronx-cc 2.27) the whole-model decode graph of 8
+    # rows at the 128-page rung and the 2-row graphs of the 128- and 1,024-page rungs cannot all execute in one engine:
+    # whichever runs last stalls ("missing collectives status"), with the attention's early exit on or off; the 1- and
+    # 2-row graphs ran clean in every order, interleaved with prefill (docs/KNOWN_ISSUES.md). 8 engines x 2 is 16 users
+    # a box in flight.
+    "decode_buckets": (1, 2),
+    "page_buckets": (128, 512, 1024),
+    "prefill_page_buckets": (128, 1024),
+    "state_checkpoints": 16,
+    "state_seats": 8,
+    "host_cache_gb": 4.0,
+    "host_cache_ckpt_frac": 0.5,
+    "host_cache_batch": False,
+    "host_cache_save_once": False,
+    "pool_ascending": False,
+}
+# glm53: GLM-5.3 (models/glm_moe_dsa.py). ~745 GB of FP8 weights fit only one engine of the whole box: tp 64, ~12.7 GiB a
+# rank of weights (16 GiB without the vocab-parallel head), leaving ~5-8 GiB for the KV cache and the runtime. Its
+# experts run expert-parallel, 4 whole FP8 experts a rank through kernels/moe_ep.py (PRESET_ENV TRNRT_GLM_MOE_EP): the
+# torch expert path is a host loop that cannot be traced. Its KV cache is FP8, one 576-wide latent row a token
+# replicated on every rank (46.5 KiB a token with the indexer keys), so a rank holds ~22.5K tokens per GiB; it has no
+# recurrent state, so no state checkpoints and no host tier. Decode buckets 1-16. The context is what the device
+# selection of its indexer holds today (models/mla_rope.select, kernels/dsa_topk.py: a row in at most 4,096 scores per
+# partition, so a 1,024-row prefill chunk over at most 4,096 keys): 4,096 tokens, until a two-stage selection serves
+# longer rows. tests/test_builds.py checks every graph shape of this build against the kernel's limit.
+PRESETS["glm53"] = {
+    **_NO_SPEC,
+    "tp": 64,
+    "max_model_len": 4096,
+    "page_size": 256,
+    "kv_cache_dtype": "fp8",
+    "kv_cache_gb": 3.0,
+    "max_num_seqs": 16,
+    "max_running": 16,
+    "decode_buckets": (1, 2, 4, 8, 16),
+    "page_buckets": (16,),
+    "prefill_page_buckets": (16,),
+    # Prefill chunks of at most 1,024 rows: a 4,096-row chunk's layer runs hold the indexer's per-head scores ([4,096,
+    # 32, 4,096] fp32, 2 GiB) and needed 4.5 GB of scratchpad each (neuronx-cc 2.27), and with them the engine's graphs
+    # did not fit a NeuronCore's HBM (Allocation Failure at load, 22.8 GiB a logical core). Longer chunks return once
+    # the indexer scores and selects in one kernel, with no such transient.
+    "max_prefill_tokens": 1024,
+    "prefill_buckets": (512, 1024),
+    "state_checkpoints": 0,
+    "state_seats": 16,
+    "host_cache_gb": 0.0,
+    "host_cache_ckpt_frac": 0.5,
+    "host_cache_batch": False,
+    "host_cache_save_once": False,
+    "pool_ascending": False,
+}
+# dsv41: DeepSeek-V4.1-Flash (models/dsv41_engine.py), the shapes of its first device check: one engine of the box at tp
+# 64, a 4,096-token context (one page bucket of 128 pages of 32 tokens; a page holds whole compressed groups of either
+# ratio), 1,024-token prefill chunks, decode buckets 1-16. Its KV cache is bf16 (the model refuses an FP8 one): the
+# compressed keys of its key sources, 1,600 elements a token at the released config, replicated on every rank, so
+# 1 GiB a rank holds ~335K tokens, far past 16 seats x 4,096. Its window rings and open compressor groups are
+# recurrent state rows (~5 MiB a row at the released config: 40 layers x a 128-token window x 512 bf16), so prefix
+# hits resume from state checkpoints: one per seat. No host tier: nothing it holds needs one at this context.
+PRESETS["dsv41"] = {
+    **_NO_SPEC,
+    # its routed experts as the XLA path's dense slots (models/dsv41_model.py MoE): this port has no NKI expert path yet,
+    # and the engine refuses moe_kernel "nki" for it, which is the default on a NeuronCore
+    "moe_kernel": "xla",
+    "tp": 64,
+    "max_model_len": 4096,
+    "page_size": 32,
+    "kv_cache_dtype": "auto",
+    "kv_cache_gb": 1.0,
+    "max_prefill_tokens": 1024,
+    "prefill_buckets": (1024,),
+    "max_num_seqs": 16,
+    "max_running": 16,
+    "decode_buckets": (1, 2, 4, 8, 16),
+    "page_buckets": (128,),
+    "prefill_page_buckets": (128,),
+    "state_checkpoints": 16,
+    "state_seats": 16,
+    "host_cache_gb": 0.0,
+    "host_cache_ckpt_frac": 0.5,
+    "host_cache_batch": False,
+    "host_cache_save_once": False,
+    "pool_ascending": False,
+}
 # The build with no --preset (and no --users): every argument default below is its value.
 DEFAULT_PRESET = "balanced"
 # auto: the build for the expected users per engine (--users N), by band: (build, fewest users, most users or None).
@@ -216,7 +313,100 @@ BUILD_FIELDS: dict[str, dict] = {
         "dsa_row_classes_cw": True,
         "dsa_rowsplit_layout": "24:2x24+4x6",
     },
+    # A model of another family runs none of GLM-5.3-Flash's DSA or KDA kernel routes: every one off.
+    "qwen38": {
+        "kda_shell": False,
+        "mhc_seam": False,
+        "shell_mix_row_split": False,
+        "state_ckpt_mid_export": False,
+        "dsa_topk_rowsplit_big": False,
+        "dsa_cp_fail_trip": False,
+        "dsa_cp_fail_attn_trip": False,
+        "dsa_slots_pipe_rows": 0,
+        "sp_gather_direct": False,
+        "dsa_drop_unread_o_dec": False,
+        "dsa_row_classes": "",
+        "dsa_row_classes_cw": False,
+        "dsa_rowsplit_layout": "",
+    },
+    "glm53": {
+        "kda_shell": False,
+        "mhc_seam": False,
+        "shell_mix_row_split": False,
+        "state_ckpt_mid_export": False,
+        "dsa_topk_rowsplit_big": False,
+        "dsa_cp_fail_trip": False,
+        "dsa_cp_fail_attn_trip": False,
+        "dsa_slots_pipe_rows": 0,
+        "sp_gather_direct": False,
+        "dsa_drop_unread_o_dec": False,
+        "dsa_row_classes": "",
+        "dsa_row_classes_cw": False,
+        "dsa_rowsplit_layout": "",
+    },
+    "dsv41": {
+        "kda_shell": False,
+        "mhc_seam": False,
+        "shell_mix_row_split": False,
+        "state_ckpt_mid_export": False,
+        "dsa_topk_rowsplit_big": False,
+        "dsa_cp_fail_trip": False,
+        "dsa_cp_fail_attn_trip": False,
+        "dsa_slots_pipe_rows": 0,
+        "sp_gather_direct": False,
+        "dsa_drop_unread_o_dec": False,
+        "dsa_row_classes": "",
+        "dsa_row_classes_cw": False,
+        "dsa_rowsplit_layout": "",
+    },
 }
+
+
+# The builds of the other model families (models/families.py, by module): a family's model runs only its own build on a
+# NeuronCore, since latency, balanced and throughput carry GLM-5.3-Flash's device kernel routes (BUILD_FIELDS) and the
+# latency build its MTP head. A family with no entry has no device build yet.
+FAMILY_BUILDS: dict[str, tuple[str, ...]] = {
+    "qwen3_5": ("qwen38",),
+    "glm_moe_dsa": ("glm53",),
+    "deepseek_v41": ("dsv41",),
+}
+# GLM-5.3-Flash's architecture names, as models/glm5_next.py ARCHITECTURES (tests/test_builds.py pins them equal). Kept as
+# strings here so that checking a GLM-5.3-Flash checkpoint imports no model module before the engine does.
+FLASH_ARCHITECTURES = ("Glm5NextForConditionalGeneration",)
+
+
+def build_refusal(model: str, build: str, device: str) -> str | None:
+    """Why `build` cannot run the checkpoint `model` on a NeuronCore, or None. A family's model runs only its family's
+    build (FAMILY_BUILDS), and a family build runs only its family; GLM-5.3-Flash runs its own three. Without this a
+    Qwen engine under balanced was refused at start with "dsa_row_classes: B 16 is not a decode bucket", which names
+    none of that. Read from a local checkpoint's config.json; a Hub id, or a directory without one, is not checked here
+    (the engine reads it later). On a CPU the routes are off (CPU_OFF_FIELDS), so nothing is checked."""
+    if device != "neuron":
+        return None
+    try:
+        with open(os.path.join(model, "config.json")) as f:
+            arch = (json.load(f).get("architectures") or [None])[0]
+    except (OSError, ValueError, AttributeError):
+        return None
+    owner = {b: m for m, bs in FAMILY_BUILDS.items() for b in bs}
+    if arch in FLASH_ARCHITECTURES:
+        return (
+            f"--preset {build} is the {owner[build]} family's build; {arch} runs latency, balanced or throughput"
+            if (build in owner)
+            else None
+        )
+    from .models import families  # imports nothing; a family's own module is not imported here
+
+    fam = families.family(arch)
+    if fam is None:
+        return None  # an architecture no family serves: the loader says so
+    mine = FAMILY_BUILDS.get(fam.module, ())
+    if build in mine:
+        return None
+    routes = "GLM-5.3-Flash's device kernel routes (DSA row classes, KDA and mHC forms, MTP)"
+    if mine:
+        return f"{arch} runs its own build, --preset {' or '.join(mine)}; the {build} build carries {routes}"
+    return f"{arch} ({fam.module}) has no device build yet; the {build} build carries {routes}"
 
 
 # The DSA row classes and form W are the device selection kernel's layout: the runner orders a batch into the classes'
@@ -246,6 +436,25 @@ def build_fields(build: str, device: str = "neuron") -> dict:
 # configuration like the decode routes: dsa_shell and mhc_pre_split bind dma_static by name at import, and every kernel
 # that folds shell.REV folds it at import. Every build runs with it.
 PRESET_ENV: dict[str, dict[str, str]] = {name: {"TRNRT_DMA_HW": "1"} for name in PRESETS}
+PRESET_ENV["glm53"]["TRNRT_GLM_MOE_EP"] = "1"  # its experts expert-parallel (models/glm_moe_dsa.py MOE_EP)
+# The family builds' vocabulary head emits fp32 logits from the matmul's fp32 accumulator (kernels/head_fp32.py) and samples
+# on each rank's vocabulary shard (PlainDecoder._sample_vp). The bf16 head rounded near-tied logits into exact ties: on
+# trn2, Qwen3.8-27B's greedy agreement with an fp32 reference over 512 tokens (64 layers, 8 in flight) was 0.926 with the
+# bf16 head, every divergence an exact device tie, and 0.998 with the fp32 head; the vocabulary-parallel sampler gave the
+# same tokens and states bit for bit and removes the full-vocabulary gather.
+for _b in ("qwen38", "glm53"):
+    PRESET_ENV[_b].update({"TRNRT_FP32_HEAD": "1", "TRNRT_VP_SAMPLER": "1"})
+# Qwen3.8-27B's device kernels (models/gdn.py, models/gqa.py): the Gated DeltaNet decode step from two rows, and the
+# head_dim-256 attention for prefill and decode. On trn2 they halved the 8-row decode step (52.95 -> 25.45 ms, 64 layers,
+# a 4,096-token rung) and passed the same accuracy check as the torch forms.
+PRESET_ENV["qwen38"].update(
+    {"TRNRT_QWEN_GDN_DECODE_KERNEL": "1", "TRNRT_QWEN_ATTN256_PREFILL": "1", "TRNRT_QWEN_ATTN256_DECODE": "1"}
+)
+# DeepSeek-V4.1-Flash without the released activation roundings (models/dsv41_engine.py, read when each rank builds the
+# model). They have never run on a device: they put copysign and float8_e4m3fn casts at e4m3fn's 448 into the graphs
+# (trn2's e4m3 tops out at 240), and at tp 64 the model refuses them outright, since its expert slices are not whole
+# blocks of 32 there. The device form this port follows was measured without them.
+PRESET_ENV["dsv41"]["TRNRT_DSV41_QUANTIZE"] = "0"
 _warned: set[str] = set()
 
 
@@ -698,6 +907,9 @@ def engine_config(argv: list[str], core_base: int = 0):
     from .config import EngineConfig
 
     a = parse_engine_args(argv)
+    why = build_refusal(a.model, a.preset, a.device)
+    if why:
+        raise SystemExit(f"trnrt: {why}")
     return EngineConfig(
         model_path=a.model,
         model_revision=a.revision,
@@ -995,6 +1207,10 @@ def cmd_serve(argv: list[str]) -> int:
     env.setdefault("TRNRT_START_LOCK", os.path.join("/tmp", f"trnrt-start-lock-{a.port}"))  # noqa: S108
     # --engines, --startup-timeout and --timeout-keep-alive are serve's own; --allow-compile goes on: engine takes it
     engine_argv = _without(_without(_without(argv, "--engines"), "--startup-timeout"), "--timeout-keep-alive")
+    # Each engine's first core: i x the tensor-parallel degree the engines run, their build's unless --tp is given.
+    # serve's own parse does not apply the build, so a.tp is the bare default (32): with qwen38 (tp 8) engine 1 started on
+    # cores 32-39 and engine 2 on cores 64-71, which do not exist, and was refused (no rank could pin to a NUMA node).
+    tp = parse_engine_args(engine_argv).tp
     procs: list[subprocess.Popen] = []
     urls = []
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))  # unwind through the finally below
@@ -1008,7 +1224,7 @@ def cmd_serve(argv: list[str]) -> int:
                 "engine",
                 *engine_argv,
                 "--core-base",
-                str(i * a.tp),
+                str(i * tp),
                 "--port",
                 str(port),
                 "--host",
