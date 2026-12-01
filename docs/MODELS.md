@@ -5,7 +5,7 @@
 | [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | `Glm5NextForConditionalGeneration` | ✅ Supported: served on `trn2.48xlarge` ([RESULTS.md](RESULTS.md)) |
 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | 🔬 Preview: served on `trn2.48xlarge` (`--preset qwen38`), checked against an fp32 reference ([On Trainium2](#on-trainium2)) |
 | [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) | `GlmMoeDsaForCausalLM` | 🧪 Experimental: runs on `trn2.48xlarge` at 4,096 tokens (`--preset glm53`) ([On Trainium2](#on-trainium2)) |
-| [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | `DeepseekV41ForCausalLM` | 🧪 Experimental: its first 4 layers run on `trn2.48xlarge` (`--preset dsv41`) ([On Trainium2](#on-trainium2)) |
+| [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | `DeepseekV41ForCausalLM` | 🧪 Experimental: its first 4 layers ran on `trn2.48xlarge` (`--preset dsv41`), before a later fix to its selection ([On Trainium2](#on-trainium2)) |
 
 ## What the levels mean
 
@@ -85,7 +85,9 @@ weights with 32 x 32 block scales, routed experts in MXFP4.
 
 ## On Trainium2
 
-On one `trn2.48xlarge` (Neuron SDK 2.32, neuronx-cc 2.27), real weights, each family's own build. The correctness checks
+On one `trn2.48xlarge` (Neuron SDK 2.32, neuronx-cc 2.27), on the code of pull request
+[#63](https://github.com/RunanywhereAI/trnrt/pull/63) before its review fixes
+([KNOWN_ISSUES.md](KNOWN_ISSUES.md#verification-status)), real weights, each family's own build. The correctness checks
 compare the device (bf16) with the same engine on the CPU in fp32: token agreement over greedy free runs, and the mean
 |difference| of the logprobs of the reference's tokens (teacher-forced), with the bars fixed before each run (agreement
 >= 0.95, mean <= 0.05). The full runs and their context are in [RESULTS.md](RESULTS.md).

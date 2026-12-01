@@ -340,10 +340,12 @@ With trn2's real acceptance (the `latency` build; about 2.2 accepted tokens per 
 ## The model families on Trainium2
 
 On one trn2.48xlarge, 30 Nov - 1 Dec 2026: Neuron SDK 2.32 (neuronx-cc 2.27.5334, libtorch-neuronx-lite
-2.11.0.1.0.1284), the image from `docker/Dockerfile` at this release's code, real weights at the revisions the code names.
-Each family runs its own build ([CONFIGURATION.md](CONFIGURATION.md)); each graph was compiled ahead of time on host CPUs
-by the capture and compile of [DEPLOY.md](DEPLOY.md), and every device run loaded them with the cache-hit assertion on.
-What each model's status means is in [MODELS.md](MODELS.md).
+2.11.0.1.0.1284), the image from `docker/Dockerfile` on the code of pull request
+[#63](https://github.com/RunanywhereAI/trnrt/pull/63) before its review fixes
+([KNOWN_ISSUES.md](KNOWN_ISSUES.md#verification-status)), real weights at the revisions the code names. Each family runs
+its own build ([CONFIGURATION.md](CONFIGURATION.md)); each graph was compiled ahead of time on host CPUs by the capture
+and compile of [DEPLOY.md](DEPLOY.md), and every device run loaded them with the cache-hit assertion on. What each
+model's status means is in [MODELS.md](MODELS.md).
 
 ### How correctness was checked
 
@@ -415,8 +417,9 @@ a box decodes 16 requests at once; at 32 users the rest wait. Every point is a v
 own check, with no errors and no request skipped for its length. The 8-user point ran 30 minutes, to end within the
 run's time window.*
 
-At 32 users the first-token p90 (77 s) is the queue for those 16 seats; 4 running per engine is the lever there, once
-4-row decode runs beside the other graphs ([KNOWN_ISSUES.md](KNOWN_ISSUES.md#qwen38-27b-three-decode-graphs-cannot-all-run-in-one-engine)).
+At 32 users the first-token p90 (77 s) includes the queue for those 16 seats; 4 running per engine is the lever there,
+once 4-row decode runs beside the other graphs
+([KNOWN_ISSUES.md](KNOWN_ISSUES.md#qwen38-27b-three-decode-graphs-cannot-all-run-in-one-engine)).
 
 ### GLM-5.3
 
@@ -436,7 +439,7 @@ statistic does not separate the device from rounding. The whole model runs: 16 r
 coherent text. HBM of the fullest NeuronCore: 20.65 GiB of 24 (18.11 tensors, 0.89 DMA rings, 0.75 shared scratchpad,
 0.61 code, 0.14 constants, 0.10 collectives, 0.05 runtime). Decode step, the whole model at its 4,096-token window,
 each call's own device time: 84.8 ms at 1 row (p10 84.0, p90 85.3, 32 calls), 366.2 ms at 16 rows (p10 351.2, p90 400.8,
-58 calls). No earlier build of GLM-5.3 ran on a device, so there is no baseline.
+58 calls). No earlier release of GLM-5.3 ran on a device, so there is no release baseline.
 GSM8K is pending: at 4,096 tokens a thinking-mode answer is cut short, and a full run at that step time would take about
 12 hours.
 
@@ -457,7 +460,7 @@ model waits on the experts' FP8 layout: as bf16 slots they do not fit a rank.
 
 ### GLM-5.3-Flash did not move
 
-`tools/graph_equiv.py`, this release's code against release 0.2.0's capture, each of the three builds, every graph and
+`tools/graph_equiv.py`, the same code against release 0.2.0's capture, each of the three builds, every graph and
 every rank:
 
 | Build | Pairs | Distinct graphs | Differ | Every rank's ordered cache keys |
@@ -484,12 +487,13 @@ every rank:
 
 ## Reproducing
 
-1. Serve the configuration under test ([DEPLOY.md](DEPLOY.md), [CONFIGURATION.md](CONFIGURATION.md)). The tables here
+1. Serve the configuration under test ([DEPLOY.md](DEPLOY.md), [CONFIGURATION.md](CONFIGURATION.md)). Except where a
+   section names its own build (the comparison with H100 and H200, the model families), the tables here
    were measured with release 0.1.0's presets (`batch8`, `batch12` and the `mtp-*` presets), which later releases map to
    the builds of CONFIGURATION.md; reproduce them on release 0.1.0.
 2. Run [AgentX](https://github.com/SemiAnalysisAI/agentx-harness) with its standard scenario and public trace set
    against the router's `/v1` endpoint. Use a 1M-token context, one hour per concurrency point, and a load client on
-   a separate machine.
+   a separate machine (the model families' sections give their own context and durations).
 3. Count a point only if the harness marks it a valid submission.
 
 A number added to these docs states the instance, Neuron SDK, configuration, workload and shapes, precision, the
