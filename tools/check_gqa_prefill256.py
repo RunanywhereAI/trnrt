@@ -92,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
     ps, H = args.page_size, args.heads
+    if max(args.pages) >= args.pool:  # the table would hold only pool - 1 pages: a shorter rung than it reports
+        ap.error(f"--pages {max(args.pages)} needs --pool above it (page 0 is the null page), not {args.pool}")
 
     from trnrt import platform
 
@@ -147,6 +149,10 @@ def main(argv: list[str] | None = None) -> int:
             if max(args.pages) == P and min(args.chunks) == C:
                 starts.append(args.deep)
             starts = [s for s in starts if s + C <= P * ps]
+            if not starts:  # a case that runs nothing is no result, never a pass
+                print(f"C {C} P {P}: NO-RESULT no start fits a {C}-row chunk in {P} pages of {ps}")
+                no_result = True
+                continue
             try:
                 f, ft = torch.compile(route, **opts), torch.compile(route_tapped, **opts)
             except Exception as e:  # noqa: BLE001
