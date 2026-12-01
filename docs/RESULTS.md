@@ -434,8 +434,9 @@ The logprobs pass. Agreement does not: four layers of GLM-5.3 give a near-unifor
 of 0.005-0.05 nat where runs part), and the CPU alone, differing only in its KV dtype, agrees 0.594, so at this depth the
 statistic does not separate the device from rounding. The whole model runs: 16 requests at once, every logprob finite,
 coherent text. HBM of the fullest NeuronCore: 20.65 GiB of 24 (18.11 tensors, 0.89 DMA rings, 0.75 shared scratchpad,
-0.61 code, 0.14 constants, 0.10 collectives, 0.05 runtime). Decode step, device time: 84.8 ms at 1 row (p10 84.0, p90
-85.3), 366.2 ms at 16 rows (p10 351.2, p90 400.8).
+0.61 code, 0.14 constants, 0.10 collectives, 0.05 runtime). Decode step, the whole model at its 4,096-token window,
+each call's own device time: 84.8 ms at 1 row (p10 84.0, p90 85.3, 32 calls), 366.2 ms at 16 rows (p10 351.2, p90 400.8,
+58 calls). No earlier build of GLM-5.3 ran on a device, so there is no baseline.
 GSM8K is pending: at 4,096 tokens a thinking-mode answer is cut short, and a full run at that step time would take about
 12 hours.
 
