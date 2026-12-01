@@ -519,7 +519,7 @@ class LLMEngine:
         from ..models.plain import PlainDecoder
 
         n = params.prompt_logprobs
-        if n is None or not 0 <= n <= NUM_TOP_LOGPROBS:
+        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= NUM_TOP_LOGPROBS:
             raise ValueError(f"prompt_logprobs must be 0 to {NUM_TOP_LOGPROBS}, not {n}")
         model = getattr(self, "model", None)
         if not isinstance(model, PlainDecoder) or isinstance(model, DeepseekV41ForCausalLM):

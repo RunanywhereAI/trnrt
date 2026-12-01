@@ -123,7 +123,7 @@ def test_prompt_logprobs_the_prefill_would_refuse_are_refused_when_added():
     ):
         with pytest.raises(ValueError, match="beside a token mask"):
             eng.add_request([1, 2, 3], sp)
-    for n in (-1, 21):
+    for n in (-1, 21, 1.5, True):
         with pytest.raises(ValueError, match="must be 0 to 20"):
             eng.add_request([1, 2, 3], SamplingParams(prompt_logprobs=n))
     for n in (0, 20):
