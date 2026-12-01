@@ -5,15 +5,51 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ## [Unreleased]
 
+The three experimental model families on Trainium2. Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash ran on a
+trn2.48xlarge for the first time, and each has a build of its own. GLM-5.3-Flash's graphs did not move:
+`tools/graph_equiv.py` finds every graph of its three builds equal to 0.2.0's, with each rank's ordered cache keys
+identical ([docs/RESULTS.md](docs/RESULTS.md)). Rebuild the compile cache for the family builds.
+
+### Fixed
+
+- The experimental families could not start on a NeuronCore under any build: `balanced` and `throughput` applied
+  GLM-5.3-Flash's device-only DSA routes to every model, and `latency` turned on MTP, which the families' decoder
+  refuses. Each family now has its own build, and a model runs only its own builds on a NeuronCore (the refusal names
+  the build it needs).
+- `trnrt serve` started engine i on logical core i x 32, its own `--tp` default, whatever the build's tensor-parallel
+  degree: with an 8-rank build the second engine ran on cores 32-39 and the third was refused. Engines now start at i x
+  the build's degree.
+- GLM-5.3:
+  - its router asked for an unsorted top-k, which XLA lowers to a full sort that neuronx-cc refuses on trn2
+    (NCC_EVRF029); the router's top-ks are sorted, NaN and -inf rows rank last and the expert ids are clamped;
+  - its rope rows are stored evens first and rotated as contiguous halves, with no strided slice of the head axis;
+  - its replicated latent and indexer projections are dequantized once at load, not in every graph;
+  - its indexer selects through the exact NKI selection kernel on a NeuronCore (`kernels/dsa_topk.py`), and refuses a
+    row the kernel does not hold: the counting bisection took over 25 minutes to compile in a 4-layer decode graph;
+  - its build prefills in chunks of at most 1,024 rows: a 4,096-row chunk's per-head index scores made its graphs too
+    large for a NeuronCore's HBM.
+- DeepSeek-V4.1-Flash: its Engram key and value weights are transposed on the host (a Neuron device tensor refuses
+  `.contiguous()` of a transposed slice), and its build runs the experts on the XLA path, the only one its port has.
+- Qwen3.8-27B: the vocabulary head's logits were bf16, which rounded near-tied logits into exact ties; greedy agreement
+  with an fp32 reference over 512 tokens (64 layers, 8 in flight) went from 0.926 to 0.998 with an fp32 head.
+
 ### Added
 
-- The `dsv41` build (`--preset dsv41`): DeepSeek-V4.1-Flash on one tp-64 engine a box, 4,096 tokens of context in
-  32-token pages, 1,024-token prefill chunks, bf16 KV, without the released activation roundings
-  (`TRNRT_DSV41_QUANTIZE=0`, set by the build).
-- A model may add neuronx-cc arguments per graph, by graph kind and rows (`extra_compiler_args(kind, rows)`, appended
-  after the platform's and the model type's). None by default, so no existing compile key moves.
+- Builds: `qwen38` (Qwen3.8-27B: 8 engines of 8 ranks, 262,144-token context, its device kernels), `glm53` (GLM-5.3:
+  one engine of 64 ranks, expert-parallel experts, FP8 KV, 4,096 tokens) and `dsv41` (DeepSeek-V4.1-Flash: one engine of
+  64 ranks, 4,096 tokens, without the released activation roundings), in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+- Qwen3.8-27B's device kernels, each on in `qwen38` and behind its own variable: Gated DeltaNet decode
+  (`TRNRT_QWEN_GDN_DECODE_KERNEL`), head_dim-256 attention for prefill and decode (`TRNRT_QWEN_ATTN256_PREFILL`,
+  `TRNRT_QWEN_ATTN256_DECODE`). At 8 rows and a 4,096-token rung they halved the decode step (52.95 to 25.45 ms).
+- For the families: an fp32-output vocabulary head (`TRNRT_FP32_HEAD`) and sampling on each rank's vocabulary shard
+  (`TRNRT_VP_SAMPLER`), both on in `qwen38` and `glm53`; prompt logprobs (`plp_targets`) for the families' decoder.
+- A model may add neuronx-cc arguments per graph, by graph kind and rows (`extra_compiler_args(kind, rows)`), and with
+  `CC_REPLACE_OPT` give its own optimization level in place of the platform's `-O2`. None by default, so no existing
+  compile key moves. GLM-5.3 compiles every graph at `-O1`; Qwen3.8-27B its 4-row decode graphs.
 - A model may have the host compute per-token ids for every call (`host_ids`), passed as the graphs' `ngram_ids`; the
   engine steps such a model without overlap.
+- `tools/check_mixed.py`: `--text-file`, `--score` and `--compare-plp` (decode against the prefill's teacher-forced
+  logprobs, per page rung), and `TRNRT_DUMP_STATE` / `--compare-state` for the recurrent state.
 
 ### Changed
 
@@ -21,9 +57,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
   at the chunk's first position, Engram ids hashed on the host and its key and value as two products, the indexer's
   selection by bisection with short rows taking their reachable entries, `-O1` on every graph and a 30M instruction
   limit on prefill graphs, a one-hot vocabulary head, the mHC sums one stream at a time above 512 rows, and one plain
-  `index_copy_` per tensor for the deferred cache writes. Its graphs and compile keys change. GLM-5.3-Flash's,
-  Qwen3.8-27B's and GLM-5.3's graphs and host inputs are meant to stay as they were; the `tools/graph_equiv.py` check
-  is owed.
+  `index_copy_` per tensor for the deferred cache writes. Its graphs and compile keys change.
 
 ## [0.3.0] - 2026-11-30
 
