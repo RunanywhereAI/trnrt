@@ -340,7 +340,8 @@ With trn2's real acceptance (the `latency` build; about 2.2 accepted tokens per 
 ## The model families on Trainium2
 
 On one trn2.48xlarge, 30 Nov - 1 Dec 2026: Neuron SDK 2.32 (neuronx-cc 2.27.5334, libtorch-neuronx-lite
-2.11.0.1.0.1284), the image from `docker/Dockerfile` at this release's code, real weights at the revisions the code names.
+2.11.0.1.0.1284), the image from `docker/Dockerfile` on 0.4.0's code as it stood before its last changes
+([KNOWN_ISSUES.md](KNOWN_ISSUES.md#verification-status)), real weights at the revisions the code names.
 Each family runs its own build ([CONFIGURATION.md](CONFIGURATION.md)); each graph was compiled ahead of time on host CPUs
 by the capture and compile of [DEPLOY.md](DEPLOY.md), and every device run loaded them with the cache-hit assertion on.
 What each model's status means is in [MODELS.md](MODELS.md).
@@ -457,7 +458,7 @@ model waits on the experts' FP8 layout: as bf16 slots they do not fit a rank.
 
 ### GLM-5.3-Flash did not move
 
-`tools/graph_equiv.py`, this release's code against release 0.2.0's capture, each of the three builds, every graph and
+`tools/graph_equiv.py`, the same code against release 0.2.0's capture, each of the three builds, every graph and
 every rank:
 
 | Build | Pairs | Distinct graphs | Differ | Every rank's ordered cache keys |
@@ -484,12 +485,13 @@ every rank:
 
 ## Reproducing
 
-1. Serve the configuration under test ([DEPLOY.md](DEPLOY.md), [CONFIGURATION.md](CONFIGURATION.md)). The tables here
+1. Serve the configuration under test ([DEPLOY.md](DEPLOY.md), [CONFIGURATION.md](CONFIGURATION.md)). Except where a
+   section names its own build (the comparison with H100 and H200, the model families), the tables here
    were measured with release 0.1.0's presets (`batch8`, `batch12` and the `mtp-*` presets), which later releases map to
    the builds of CONFIGURATION.md; reproduce them on release 0.1.0.
 2. Run [AgentX](https://github.com/SemiAnalysisAI/agentx-harness) with its standard scenario and public trace set
    against the router's `/v1` endpoint. Use a 1M-token context, one hour per concurrency point, and a load client on
-   a separate machine.
+   a separate machine (the model families' sections give their own context and durations).
 3. Count a point only if the harness marks it a valid submission.
 
 A number added to these docs states the instance, Neuron SDK, configuration, workload and shapes, precision, the

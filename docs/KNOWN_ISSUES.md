@@ -3,10 +3,16 @@
 ## Verification status
 
 Checked on one trn2.48xlarge on 24-25 Nov 2026, on release 0.2.0's code plus the serve fixes and `benchmarks/` added
-after it. Release 0.3.0 then added the experimental model families: new modules under `trnrt/models/` and
-`trnrt/kernels/`, and a dispatch in `trnrt/models/config.py` and `trnrt/models/loader.py` that GLM-5.3-Flash does not
-take. These checks have not been run again on 0.3.0's commit; `tools/graph_equiv.py` against 0.2.0's capture is owed
-for it:
+after it. Release 0.3.0 then added the other model families: new modules under `trnrt/models/` and `trnrt/kernels/`, and
+a dispatch in `trnrt/models/config.py` and `trnrt/models/loader.py` that GLM-5.3-Flash does not take. Release 0.4.0 ran
+them on Trainium2 ([RESULTS.md](RESULTS.md#the-model-families-on-trainium2)), and on the code those runs used,
+`tools/graph_equiv.py` found every graph of GLM-5.3-Flash's three builds equal to 0.2.0's capture
+([RESULTS.md](RESULTS.md#glm-53-flash-did-not-move)). The review fixes that followed are in 0.4.0 and have not run on a
+device: they change DeepSeek-V4.1-Flash's selection (its graphs move;
+[below](#found-in-review-of-the-model-families-not-yet-fixed)) and edit `trnrt/engine/sampler.py` and
+`trnrt/models/gqa.py` on the same lines. 0.4.0 also locks CI's and the image's package installs by hash, at the same
+transformers and tokenizers versions. Neither that comparison nor the checks below have been run again on 0.3.0's or
+0.4.0's commit:
 
 | Check | Result |
 |---|---|
