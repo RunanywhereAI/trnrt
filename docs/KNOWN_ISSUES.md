@@ -26,18 +26,17 @@ in [RESULTS.md](RESULTS.md):
 | Outputs on the device | Byte-identical to that build's on 384 of 384 requests |
 | The README's two-engine serve | Passed end to end |
 
-## Qwen3.8-27B: decode graphs of 4 or more rows stall after the early-exit graphs
+## Qwen3.8-27B: the 8-row decode graph stalls after graphs of larger page windows
 
 On trn2 (Neuron SDK 2.32, neuronx-cc 2.27), Qwen3.8-27B's whole-model decode graph of 8 rows at the 128-page rung
-(32,768 tokens) stalled when it ran after the 2-row decode graphs of the 512- and 1,024-page rungs, the ones whose
-head_dim-256 attention stops early at the longest row's context (`trnrt/kernels/gqa_decode256.py`). Every rank waited
-for its collectives ("missing collectives status", no MODEL_STOP within 31 s) and the engine exited. The same graph ran
-clean when it was the first to run, and after a 2-row graph without the early exit; the 1- and 2-row graphs ran clean in
-every order, interleaved with prefill.
+(32,768 tokens) stalled when it ran after decode graphs of the 512- and 1,024-page rungs: every rank waited for its
+collectives ("missing collectives status", no MODEL_STOP within 31 s) and the engine exited. The same graph ran clean
+when it ran first. Turning off the head_dim-256 attention's early exit (`trnrt/kernels/gqa_decode256.py`) did not change
+it, so the trigger is the earlier graphs, not the exit; which property of them is not yet known. The 1- and 2-row
+decode graphs ran clean in every order, interleaved with prefill, at every rung.
 
 So the `qwen38` build serves decode buckets 1 and 2 only, with at most 2 requests running per engine (`--max-running`):
-16 in flight on a box of 8 engines, the rest waiting. Turning the early exit off (rows read rung-wide) would bring the
-4- and 8-row buckets back; that build has not yet been checked on a device.
+16 in flight on a box of 8 engines, the rest waiting.
 
 ## Prompt processing: a small share of sparse-attention selections are inexact
 
