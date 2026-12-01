@@ -27,7 +27,8 @@
 **TrnRT** is an open inference engine for large language models on AWS Trainium. It serves an OpenAI-compatible API
 from one `trn2.48xlarge`, runs decode as NKI megakernels (about one kernel per layer half), and keeps a prefix cache
 across device and host memory. **GLM-5.3-Flash is the first supported model. Qwen3.8-27B is in preview, served on Trainium2; GLM-5.3 and
-DeepSeek-V4.1-Flash are experimental, run on Trainium2 at their first shapes.**
+DeepSeek-V4.1-Flash are experimental: GLM-5.3 runs on Trainium2 at 4,096 tokens, and DeepSeek-V4.1-Flash's first 4
+layers have run there.**
 
 The cards below are GLM-5.3-Flash's. How we built it, with the AgentX results: [Serving GLM-5.3-Flash on one Trainium2 box with NKI layer megakernels](https://runanywhere.ai/blog/glm-5-3-flash-trainium2-nki-megakernels).
 
@@ -223,9 +224,10 @@ builds replace. At release 0.1.0, this repository passed these checks against th
 
 On 0.2.0's code with the serve fixes (24-25 Nov 2026), the builds read EQUAL against their reference builds, with
 bitwise-equal outputs on the device, and the comparison with H100 and H200 above is a run of that code. 0.3.0 added the
-other model families behind a dispatch in two traced files, and 0.4.0 ran them on Trainium2. On the code those runs
-used, `tools/graph_equiv.py` finds every graph of the three builds equal to 0.2.0's. Neither that comparison nor the
-device checks, nor the two-engine serve, has been run on 0.4.0's own commit, which adds changes made after those runs
+other model families behind a dispatch in two traced files. They first ran on Trainium2 on 30 Nov - 1 Dec 2026, on the
+code of pull request [#63](https://github.com/RunanywhereAI/trnrt/pull/63) before its review fixes, and on that code
+`tools/graph_equiv.py` finds every graph of the three builds equal to 0.2.0's. Neither that comparison nor the device
+checks, nor the two-engine serve, has been run on 0.4.0's own commit
 ([KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md#verification-status)).
 
 ### Qwen3.8-27B (preview)
@@ -241,16 +243,17 @@ prompt cache flushed before each, with `--max-context-length 262144` (the model'
 | 16 | 60 (1,209 requests) | 20.1 | 1,969 | 25.4 | 1.3 s / 20.7 s | 94.0% | 3.17 / 12.22 |
 | 8 | 30 (379 requests) | 12.5 | 1,258 | 24.8 | 1.7 s / 18.2 s | 94.8% | 2.03 / 7.81 |
 
-<sub>Measured 30 Nov - 1 Dec 2026 on Neuron SDK 2.32, on 0.4.0's code as it stood before its last changes; self-run, not
-an official InferenceX result, and not compared with a GPU here. P90 tok/s per user: 1 / the p90 inter-token latency.
-Prompt read from the cache: the share of the profiled requests' input tokens the server reported as cached. Tokens per
-$: total tokens (input, cached input included, and output) at AWS's Capacity Block list price for trn2.48xlarge, $2.235
-per chip-hour (read 24 Nov 2026), and at SemiAnalysis's rate for trn2, $0.58 per chip-hour. With at most 2 running per
-engine, a box decodes 16 requests at once; at 32 users the rest wait. Every point is a valid submission by the
-harness's own check. The 8-user point ran 30 minutes, to end within the run's time window. On the same serve, GSM8K is
-97.42% (± 0.44; 1,319 problems, 5-shot, strict match) and the needle 3 of 3. Every table and how each was checked:
-[docs/RESULTS.md](docs/RESULTS.md#qwen38-27b); GLM-5.3's and DeepSeek-V4.1-Flash's device checks, with what they did
-not pass, are there too.</sub>
+<sub>Measured 30 Nov - 1 Dec 2026 on Neuron SDK 2.32, on the code of pull request
+[#63](https://github.com/RunanywhereAI/trnrt/pull/63) before its review fixes; self-run, not an official InferenceX
+result, and not compared with a GPU here. P90 tok/s per user: 1 / the p90 inter-token latency. Prompt read from the
+cache: the share of the profiled requests' input tokens the server reported as cached. Tokens per $: total tokens
+(input, cached input included, and output) at AWS's Capacity Block list price for trn2.48xlarge, $2.235 per chip-hour
+(read 24 Nov 2026), and at SemiAnalysis's rate for trn2, $0.58 per chip-hour. With at most 2 running per engine, a box
+decodes 16 requests at once; at 32 users the rest wait. Every point is a valid submission by the harness's own check.
+The 8-user point ran 30 minutes, to end within the run's time window. On the same serve, GSM8K is 97.42% (± 0.44; 1,319
+problems, 5-shot, strict match) and the needle 3 of 3. Every table and how each was checked:
+[docs/RESULTS.md](docs/RESULTS.md#qwen38-27b); GLM-5.3's and DeepSeek-V4.1-Flash's device checks, with what they did not
+pass, are there too.</sub>
 
 ## How it works
 
@@ -265,8 +268,8 @@ not pass, are there too.</sub>
 Decode is not limited by memory bandwidth here; small instructions, kernel boundaries and exposed collectives dominate it. So
 each decode megakernel follows three rules: keep the working set in SBUF, use both physical cores symmetrically, and move
 the collectives into the kernel. [docs/MEGAKERNELS.md](docs/MEGAKERNELS.md) walks through every kernel. The diagram is
-GLM-5.3-Flash's layout; each other model's build sets its own engines and degree
-([docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
+GLM-5.3-Flash's layout; each other model's build sets its own tensor-parallel degree, and `serve --engines` the number
+of engines to match ([docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
 
 ## Repository layout
 

@@ -85,7 +85,8 @@ weights with 32 x 32 block scales, routed experts in MXFP4.
 
 ## On Trainium2
 
-On one `trn2.48xlarge` (Neuron SDK 2.32, neuronx-cc 2.27), on 0.4.0's code as it stood before its last changes
+On one `trn2.48xlarge` (Neuron SDK 2.32, neuronx-cc 2.27), on the code of pull request
+[#63](https://github.com/RunanywhereAI/trnrt/pull/63) before its review fixes
 ([KNOWN_ISSUES.md](KNOWN_ISSUES.md#verification-status)), real weights, each family's own build. The correctness checks
 compare the device (bf16) with the same engine on the CPU in fp32: token agreement over greedy free runs, and the mean
 |difference| of the logprobs of the reference's tokens (teacher-forced), with the bars fixed before each run (agreement
