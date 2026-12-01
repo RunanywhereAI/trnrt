@@ -3,19 +3,19 @@
 | Model | Architecture | Status |
 |---|---|---|
 | [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | `Glm5NextForConditionalGeneration` | ✅ Supported: served on `trn2.48xlarge` ([RESULTS.md](RESULTS.md)) |
-| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
-| [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) | `GlmMoeDsaForCausalLM` | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
-| [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | `DeepseekV41ForCausalLM` | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
+| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | 🔬 Preview: served on `trn2.48xlarge` (`--preset qwen38`), checked against an fp32 reference ([On Trainium2](#on-trainium2)) |
+| [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) | `GlmMoeDsaForCausalLM` | 🧪 Experimental: runs on `trn2.48xlarge` at 4,096 tokens (`--preset glm53`) ([On Trainium2](#on-trainium2)) |
+| [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | `DeepseekV41ForCausalLM` | 🧪 Experimental: its first 4 layers run on `trn2.48xlarge` (`--preset dsv41`) ([On Trainium2](#on-trainium2)) |
 
 ## What the levels mean
 
 | Level | Meaning | Evidence |
 |---|---|---|
-| Experimental | The code is in the tree. It parses the released `config.json` through the config and loader dispatch, and on reduced random configurations it matches an upstream reference on CPU. Not run on Trainium by this repository | CPU tests in CI, each stating its dimensions, tensor-parallel degree and tolerance |
+| Experimental | The code is in the tree. It parses the released `config.json` through the config and loader dispatch, and on reduced random configurations it matches an upstream reference on CPU. It may run on Trainium2, but has not passed every correctness check fixed in advance there | CPU tests in CI, each stating its dimensions, tensor-parallel degree and tolerance; device runs in [On Trainium2](#on-trainium2) |
 | Preview | Real weights run on a `trn2.48xlarge` at a named tensor-parallel degree and pass a correctness check fixed in advance | An entry in [RESULTS.md](RESULTS.md) with the context [AGENTS.md](../AGENTS.md) asks of every number |
 | Supported | Served end to end with `python -m trnrt serve` at a named release, with a preset, a compile cache, and measured throughput and latency on a named workload | The same, for that release |
 
-No device number is published for an experimental model.
+An experimental model's device numbers are reported with the checks they did not pass, never as a served result.
 
 ## How the experimental families are built
 
@@ -83,12 +83,16 @@ weights with 32 x 32 block scales, routed experts in MXFP4.
 | Not yet | the DSpark draft head, MXFP4 experts kept packed on the device, FP8 KV caches, speculative decoding |
 | Found on the way | DeepSeek's released reference reads a stale index key in a decode step that leaves a compression group open; the test harness corrects it at run time and a test pins both behaviours |
 
-## Device paths not yet run
+## On Trainium2
 
-Nothing below has run on Trainium2. Each is what a device bring-up of these models starts from.
+On one `trn2.48xlarge` (Neuron SDK 2.32, neuronx-cc 2.27), real weights, each family's own build. The correctness checks
+compare the device (bf16) with the same engine on the CPU in fp32: token agreement over greedy free runs, and the mean
+|difference| of the logprobs of the reference's tokens (teacher-forced), with the bars fixed before each run (agreement
+>= 0.95, mean <= 0.05). The full runs and their context are in [RESULTS.md](RESULTS.md).
 
-| Model | Before a device run |
-|---|---|
-| Qwen3.8-27B | capture and compile its graphs on a CPU host; one engine of 8 ranks (`--tp 8`): the 24 query heads do not split over 16. The Gated DeltaNet prefill kernel route is opt-in (`TRNRT_QWEN_GDN_KERNEL=1`) |
-| GLM-5.3 | a MoE route at tp 64: the expert-parallel layout (`TRNRT_GLM_MOE_EP=1`, `tools/check_moe_ep.py` first); per-graph compiler arguments for its decode pieces |
-| DeepSeek-V4.1-Flash | the `dsv41` build (`--preset dsv41`: tp 64, 4,096 tokens, `TRNRT_DSV41_QUANTIZE=0`) carries the forms a first device check needs: padding rows of a prefill chunk at its first position, Engram ids hashed on the host, its key and value as two products of weights transposed at load, the indexer's selection by bisection with short rows taking their reachable entries (`TRNRT_DSV41_SELECT=topk` for the top-k form), every graph at `-O1` and prefill graphs with a 30M instruction limit, the vocabulary shard placed by a one-hot multiply, the mHC sums one stream at a time above 512 rows, and the deferred cache writes as one plain `index_copy_` per tensor. Still open: prefill runs as one graph over all layers (the indexer's selection must not cross a cut between layers), which suits a few layers, not all 40; the experts are dense bf16 slices dequantized from their FP8 refit, which by the released shapes come to about 17 GB a rank at tp 64 over 40 layers, past a logical NeuronCore's 24 GiB; prompt logprobs are not served; with the released roundings on, tensor parallelism needs expert and output-projection slices of whole 32-blocks, which the released expert width is not at 64 ranks, and where ranks share an output group that path builds a slightly different graph on each rank; the exact MXFP4-to-FP8 refit is checked row by row at load and refuses a row it cannot hold exactly, so whether every released expert row fits shows only on the real checkpoint |
+| Model | What ran | Correctness | Speed | Open |
+|---|---|---|---|---|
+| Qwen3.8-27B | `--preset qwen38`: 8 engines of 8 ranks; its Gated DeltaNet decode, head_dim-256 attention, fp32 head and vocabulary-parallel sampler | All 64 layers, 8 in flight, 16 prompts: agreement 0.979, mean 0.0045; recurrent state as close to fp32 as the torch forms'; decode against prefill at 32K, 128K and 256K contexts: mean 0.0048, no divergence. GSM8K and the needle: [RESULTS.md](RESULTS.md) | served: AgentX in [RESULTS.md](RESULTS.md). The kernels halved the 8-row decode step at a 4,096-token rung (52.95 to 25.45 ms, device time), a bucket not yet served ([KNOWN_ISSUES.md](KNOWN_ISSUES.md)) | the 4- and 8-row decode buckets; the MTP head, FP8 checkpoints, the vision tower |
+| GLM-5.3 | `--preset glm53`: one engine of 64 ranks, expert-parallel experts, FP8 KV, 4,096 tokens, every graph at `-O1` | First 4 layers: mean 0.026 (passes), agreement 0.758 (below the bar; the CPU alone, FP8 against fp32 KV, agrees 0.594, so at 4 layers agreement does not separate the device from rounding). The whole model runs, 16 requests at once, coherent | decode step 84.8 ms at 1 row, 366 ms at 16 rows (device time) | contexts past 4,096 tokens: a two-stage index selection for long rows, the indexer's scores fused with the selection for prefill, a context-parallel latent cache; GSM8K |
+| DeepSeek-V4.1-Flash | `--preset dsv41`: one engine of 64 ranks, 4,096 tokens, the experts on the XLA path, without the released activation roundings | First 4 layers: mean 0.031 (passes), agreement 0.766 (below the bar; the same 4 layers on the CPU in bf16 agree 0.594 with fp32, with larger outliers, so the gap is bf16 arithmetic, not the device) | not measured | the whole model: the FP8 expert layout (the bf16 expert slots do not fit a rank), prefill and decode cut into layer runs, an fp32 head; GSM8K |
+
