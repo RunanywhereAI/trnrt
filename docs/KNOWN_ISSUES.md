@@ -30,9 +30,10 @@ in [RESULTS.md](RESULTS.md):
 
 On trn2 (Neuron SDK 2.32, neuronx-cc 2.27), Qwen3.8-27B's whole-model decode graph of 8 rows at the 128-page rung
 (32,768 tokens) stalled when it ran after decode graphs of the 512- and 1,024-page rungs: every rank waited for its
-collectives ("missing collectives status", no MODEL_STOP within 31 s) and the engine exited. The same graph ran clean
+collectives ("missing collectives status", no MODEL_STOP within 31 s, Sequencer BAD_OPCODE) and the engine exited. The same graph ran clean
 when it ran first. Turning off the head_dim-256 attention's early exit (`trnrt/kernels/gqa_decode256.py`) did not change
-it, so the trigger is the earlier graphs, not the exit; which property of them is not yet known. The 1- and 2-row
+it, so the trigger is the earlier graphs, not the exit; which property of them (their page window, or their number) is
+under investigation. The 1- and 2-row
 decode graphs ran clean in every order, interleaved with prefill, at every rung.
 
 So the `qwen38` build serves decode buckets 1 and 2 only, with at most 2 requests running per engine (`--max-running`):
