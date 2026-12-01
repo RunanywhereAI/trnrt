@@ -79,8 +79,8 @@ def share(got: torch.Tensor, want: torch.Tensor) -> float:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], allow_abbrev=False)
-    ap.add_argument("--rows", type=int, nargs="*", default=[1, 2, 4, 8, 16], help="single-call buckets")
-    ap.add_argument("--chain-rows", type=int, nargs="*", default=[8, 16], help="rows of each chain")
+    ap.add_argument("--rows", type=int, nargs="+", default=[1, 2, 4, 8, 16], help="single-call buckets")
+    ap.add_argument("--chain-rows", type=int, nargs="+", default=[8, 16], help="rows of each chain")
     ap.add_argument("--calls", type=int, default=16, help="calls in one chain graph (>= 16 for the gate)")
     ap.add_argument("--plant-call", type=int, default=11, help="the call whose input the plant moves")
     ap.add_argument("--plant-on", choices=("v", "q"), default="v", help="the input the plant moves")
