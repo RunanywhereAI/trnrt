@@ -89,7 +89,7 @@ def _dump_worker(*args, **kw) -> None:
             return torch.zeros(1)  # serve() reads a first call's output back once
         return exec_(self, name, key, host_args)
 
-    mr.ModelRunner._exec = _exec
+    mr.ModelRunner._exec = _exec  # type: ignore[method-assign]  # the dump hook wraps _exec in this rank process only
     tp.worker_main(*args, **kw)
 
 
