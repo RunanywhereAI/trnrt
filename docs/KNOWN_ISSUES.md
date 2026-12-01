@@ -11,9 +11,9 @@ found every graph of GLM-5.3-Flash's three builds equal to 0.2.0's capture
 ([RESULTS.md](RESULTS.md#glm-53-flash-did-not-move)). The review fixes that followed are in 0.4.0 and have not run on a
 device: they change DeepSeek-V4.1-Flash's selection (its graphs move;
 [below](#found-in-review-of-the-model-families-not-yet-fixed)) and edit `trnrt/engine/sampler.py` and
-`trnrt/models/gqa.py` on the same lines. In 0.4.0 the `pip install` commands of CI and the image also read hash-locked
-files, at the same transformers and tokenizers versions. Neither that comparison nor the checks below have been run
-again on 0.3.0's or 0.4.0's commit:
+`trnrt/models/gqa.py` on the same lines. In 0.4.0 every `pip install` in CI and the image that downloads packages also
+reads a hash-locked file, at the same transformers and tokenizers versions (the installs of the local checkout download
+nothing). Neither that comparison nor the checks below have been run again on 0.3.0's or 0.4.0's commit:
 
 | Check | Result |
 |---|---|

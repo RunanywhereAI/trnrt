@@ -24,11 +24,11 @@
   <a href="https://runanywhere.ai"><b>runanywhere.ai</b></a>
 </p>
 
-**TrnRT** is an open inference engine for large language models on AWS Trainium. It serves an OpenAI-compatible API
-from one `trn2.48xlarge`, runs decode as NKI megakernels (about one kernel per layer half), and keeps a prefix cache
-across device and host memory. **GLM-5.3-Flash is the first supported model. Qwen3.8-27B is in preview, served on Trainium2; GLM-5.3 and
-DeepSeek-V4.1-Flash are experimental: GLM-5.3 runs on Trainium2 at 4,096 tokens, and DeepSeek-V4.1-Flash's first 4
-layers have run there.**
+**TrnRT** is an open inference engine for large language models on AWS Trainium. It serves an OpenAI-compatible API from
+one `trn2.48xlarge`, runs decode as NKI megakernels (about one kernel per layer half), and keeps a prefix cache across
+device and host memory. **GLM-5.3-Flash is the first supported model. Qwen3.8-27B is in preview, served on Trainium2;
+GLM-5.3 and DeepSeek-V4.1-Flash are experimental: GLM-5.3 runs on Trainium2 at a 4,096-token context, and
+DeepSeek-V4.1-Flash's first 4 layers have run there.**
 
 The cards below are GLM-5.3-Flash's. How we built it, with the AgentX results: [Serving GLM-5.3-Flash on one Trainium2 box with NKI layer megakernels](https://runanywhere.ai/blog/glm-5-3-flash-trainium2-nki-megakernels).
 
@@ -226,8 +226,8 @@ On 0.2.0's code with the serve fixes (24-25 Nov 2026), the builds read EQUAL aga
 bitwise-equal outputs on the device, and the comparison with H100 and H200 above is a run of that code. 0.3.0 added the
 other model families behind a dispatch in two traced files. They first ran on Trainium2 on 30 Nov - 1 Dec 2026, on the
 code of pull request [#63](https://github.com/RunanywhereAI/trnrt/pull/63) before its review fixes, and on that code
-`tools/graph_equiv.py` finds every graph of the three builds equal to 0.2.0's. Neither that comparison nor the device
-checks, nor the two-engine serve, has been run on 0.4.0's own commit
+`tools/graph_equiv.py` finds every graph of GLM-5.3-Flash's three builds equal to 0.2.0's. Neither that comparison nor
+the device checks, nor the two-engine serve, has been run on 0.4.0's own commit
 ([KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md#verification-status)).
 
 ### Qwen3.8-27B (preview)
@@ -265,11 +265,11 @@ pass, are there too.</sub>
   </picture>
 </p>
 
-Decode is not limited by memory bandwidth here; small instructions, kernel boundaries and exposed collectives dominate it. So
-each decode megakernel follows three rules: keep the working set in SBUF, use both physical cores symmetrically, and move
-the collectives into the kernel. [docs/MEGAKERNELS.md](docs/MEGAKERNELS.md) walks through every kernel. The diagram is
-GLM-5.3-Flash's layout; each other model's build sets its own tensor-parallel degree, and `serve --engines` the number
-of engines to match ([docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
+Decode is not limited by memory bandwidth here; small instructions, kernel boundaries and exposed collectives dominate
+it. So each decode megakernel follows three rules: keep the working set in SBUF, use both physical cores symmetrically,
+and move the collectives into the kernel. [docs/MEGAKERNELS.md](docs/MEGAKERNELS.md) walks through every kernel. The
+diagram is GLM-5.3-Flash's layout; each other model's build sets its own tensor-parallel degree, and the
+`serve --engines` option sets the number of engines to match ([docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
 
 ## Repository layout
 

@@ -10,16 +10,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 The model families on Trainium2. Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash ran on a trn2.48xlarge for the first time,
 each with a build of its own (`--preset qwen38`, `glm53`, `dsv41`). Qwen3.8-27B is in preview: eight engines of 8 ranks
 a box, bf16, Neuron SDK 2.32, checked against an fp32 reference, with GSM8K, the needle and AgentX measured on the same
-serve. GLM-5.3 (at 4,096 tokens) and DeepSeek-V4.1-Flash (its first 4 layers) stay experimental. The conditions and
-checks behind each of these are in [docs/RESULTS.md](docs/RESULTS.md#the-model-families-on-trainium2), and what each
+serve. GLM-5.3 (at a 4,096-token context) and DeepSeek-V4.1-Flash (its first 4 layers) stay experimental. The conditions
+and checks behind each of these are in [docs/RESULTS.md](docs/RESULTS.md#the-model-families-on-trainium2), and what each
 status means in [docs/MODELS.md](docs/MODELS.md). GLM-5.3-Flash stays the supported model: on the code those runs used
 (pull request #63 before its review fixes), `tools/graph_equiv.py` finds every graph of its three builds equal to
-0.2.0's, with each rank's ordered cache keys identical. Every `pip install` command in CI, the release workflow and the
-image reads a hash-locked file. The review fixes that followed those runs are in this release and have not run on a
-device: they change DeepSeek-V4.1-Flash's selection (its graphs move) and edit `trnrt/engine/sampler.py` and
-`trnrt/models/gqa.py` on the same lines. On this release's own commit, neither the comparison with 0.2.0 nor the device
-check (`docker/check_image.py --device`, the default build served on 32 ranks) has been run
-([docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md#verification-status)). Rebuild the compile cache.
+0.2.0's, with each rank's ordered cache keys identical. Every `pip install` in CI, the release workflow and the image
+that downloads packages reads a hash-locked file (the installs of the local checkout download nothing). The review fixes
+that followed those runs are in this release and have not run on a device: they change DeepSeek-V4.1-Flash's selection
+(its graphs move) and edit `trnrt/engine/sampler.py` and `trnrt/models/gqa.py` on the same lines. On this release's own
+commit, neither the comparison with 0.2.0 nor the device check (`docker/check_image.py --device`, the default build
+served on 32 ranks) has been run ([docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md#verification-status)). Rebuild the compile
+cache.
 
 ### Fixed
 
@@ -65,7 +66,8 @@ check (`docker/check_image.py --device`, the default build served on 32 ranks) h
 - Qwen3.8-27B's device kernels, each on in `qwen38` and behind its own variable: Gated DeltaNet decode
   (`TRNRT_QWEN_GDN_DECODE_KERNEL`), head_dim-256 attention for prefill and decode (`TRNRT_QWEN_ATTN256_PREFILL`,
   `TRNRT_QWEN_ATTN256_DECODE`). At 8 rows and a 4,096-token rung they halved the decode step (52.95 to 25.45 ms, device
-  time), a bucket the `qwen38` build does not serve yet.
+  time, bf16, Neuron SDK 2.32, [docs/MODELS.md](docs/MODELS.md#on-trainium2)), a bucket the `qwen38` build does not
+  serve yet.
 - For the families: an fp32-output vocabulary head (`TRNRT_FP32_HEAD`) and sampling on each rank's vocabulary shard
   (`TRNRT_VP_SAMPLER`), both on in `qwen38` and `glm53`; prompt logprobs (`plp_targets`) for the families' decoder.
 - A model may add neuronx-cc arguments per graph, by graph kind and rows (`extra_compiler_args(kind, rows)`), and with
