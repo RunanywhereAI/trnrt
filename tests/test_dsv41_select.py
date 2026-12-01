@@ -127,15 +127,14 @@ def test_random_long_rows_with_a_nan_pick_k_entries_as_the_reference_does():
     g = torch.Generator().manual_seed(11)
     for _ in range(50):
         score, reach, lens, k = _case(int(torch.randint(0, 10_000, (1,), generator=g)), n=1, T=8, N=64)
-        long_rows = torch.nonzero(lens[0] > k).flatten()
-        if not len(long_rows):
-            continue
-        t = int(long_rows[0])
-        score[0, t, int(torch.randint(0, int(lens[0, t]), (1,), generator=g))] = math.nan
+        long_rows = torch.nonzero(lens[0] > k).flatten().tolist()
+        for t in long_rows:  # a NaN in every long row, at a reachable entry
+            score[0, t, int(torch.randint(0, int(lens[0, t]), (1,), generator=g))] = math.nan
         got = S.select_short_rows(score, reach, lens, k)
         clean = torch.where(torch.isnan(score), torch.full_like(score, torch.finfo(torch.bfloat16).min), score)
-        assert torch.equal(got[0, t], (S.reference_mask(clean, k) & reach)[0, t])
-        assert int(got[0, t].sum()) == k
+        want = S.reference_mask(clean, k) & reach
+        for t in long_rows:
+            assert torch.equal(got[0, t], want[0, t]) and int(got[0, t].sum()) == k
 
 
 def test_only_the_guard_keeps_the_short_rows_from_a_selection_that_drops_them(monkeypatch):

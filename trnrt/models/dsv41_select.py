@@ -144,7 +144,7 @@ def select_short_rows(score: torch.Tensor, reach: torch.Tensor, lens: torch.Tens
     leave that row's selection empty."""
     short = (lens <= k).unsqueeze(-1)  # [n, T, 1]
     score = torch.where(torch.isnan(score), torch.full_like(score, topk_floor(score.dtype)), score)
-    picked =topk_mask(torch.where(short, torch.zeros_like(score), score), k) & reach
+    picked = topk_mask(torch.where(short, torch.zeros_like(score), score), k) & reach
     return torch.where(short, reach, picked)
 
 
