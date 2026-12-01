@@ -23,11 +23,6 @@ class SamplingParams:
     frequency_penalty: float = 0.0
     presence_penalty: float = 0.0
     logprobs: int | None = None  # None: off; n >= 0: chosen token plus top-n (n <= 20)
-    # Prompt logprobs (vLLM `prompt_logprobs`; engine-level, for tools: the API refuses the field): for every prompt
-    # position from prompt_logprobs_start on (SGLang `logprob_start_len`), the prompt token's logprob and rank plus the
-    # top-n alternatives, from the prefill path. Position 0 has none. Only PlainDecoder models score them.
-    prompt_logprobs: int | None = None
-    prompt_logprobs_start: int = 0
     stop: tuple[str, ...] = ()  # stop strings, matched on detokenized output
     stop_token_ids: tuple[int, ...] = ()
     ignore_eos: bool = False
@@ -38,6 +33,12 @@ class SamplingParams:
     # among the first min_tokens output tokens.
     grammar: GrammarSpec | None = None
     min_tokens: int = 0
+    # Prompt logprobs (vLLM `prompt_logprobs`; engine-level, for tools: the API refuses the field): for every prompt
+    # position from prompt_logprobs_start on (SGLang `logprob_start_len`), the prompt token's logprob and rank plus the
+    # top-n alternatives, from the prefill path. Position 0 has none. Only PlainDecoder models score them. Declared last,
+    # so every field before them keeps its position.
+    prompt_logprobs: int | None = None
+    prompt_logprobs_start: int = 0
 
     @property
     def has_penalties(self) -> bool:
