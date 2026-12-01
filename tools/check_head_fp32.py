@@ -196,8 +196,8 @@ def chain(args, dev, opts, g, share) -> int:
     mag = torch.where(hp32 != 0, hp32.abs(), torch.full_like(hp32, float("inf")))
     t_, j_ = divmod(int(mag.argmin()), H)
     x = hg[pc][t_, j_]
-    _, e = torch.frexp(x.float().abs())  # |x| = m 2^e, m in [0.5, 1): bf16 keeps 7 bits after the leading one
-    ulp = float(2.0 ** (int(e) - 8))
+    _, ex = torch.frexp(x.float().abs())  # |x| = m 2^ex, m in [0.5, 1): bf16 keeps 7 bits after the leading one
+    ulp = float(2.0 ** (int(ex) - 8))
 
     def planted_h(k):
         p = torch.zeros(T, H, dtype=torch.bfloat16)
