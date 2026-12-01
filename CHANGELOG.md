@@ -31,9 +31,11 @@ identical ([docs/RESULTS.md](docs/RESULTS.md)). Rebuild the compile cache for th
 - DeepSeek-V4.1-Flash: its Engram key and value weights are transposed on the host (a Neuron device tensor refuses
   `.contiguous()` of a transposed slice), and its build runs the experts on the XLA path, the only one its port has. Its
   indexer reads a NaN score at the top-k form's floor before the bisection selection, which otherwise picked the wrong
-  entries of a long row holding one, or none.
-- Prompt logprobs on a model other than the plain decoder, or beside a token mask or penalties, are refused when the
-  request is added (a 400) instead of failing in the prefill.
+  entries of a long row holding one, or none, and the bisection keeps a collapsed interval's end, as GLM-5.3-Flash's
+  does: just above the smallest normal float it selected more than k.
+- Prompt logprobs on a model that cannot score them (GLM-5.3-Flash, DeepSeek-V4.1-Flash), beside a token mask or
+  penalties, or with more than 20 alternatives are refused when the request is added (a 400) instead of failing in the
+  prefill.
 - Qwen3.8-27B's head_dim-256 attention routes are taken only by a bf16 model: a float32 run with their variables set
   handed a float32 cache to bf16-only kernels.
 - Qwen3.8-27B: the vocabulary head's logits were bf16, which rounded near-tied logits into exact ties; greedy agreement

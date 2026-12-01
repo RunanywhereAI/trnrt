@@ -450,8 +450,9 @@ roundings. The first 4 layers, 4 prompts of 128-2,048 tokens, 32 new tokens:
 | the device (bf16) | 0.031 / 0.004 | 0.44 | 0.766 |
 | control, no device: the CPU in bf16 | 0.067 (decode) | 0.51 | 0.594 |
 
-The logprobs pass. The device's outliers (up to 0.51 nat at early decode steps) are bf16 arithmetic: the CPU in bf16 has
-larger ones, so agreement below the bar is not the device. HBM of the fullest NeuronCore: 6.55 GiB at 4 layers. The whole
+The logprobs pass. Against the same fp32 reference the CPU in bf16 does worse than the device (p99 0.51 against 0.44,
+agreement 0.594 against 0.766), which points to bf16 arithmetic rather than the device for the agreement below the bar;
+the device was not compared with the CPU in bf16 position by position. HBM of the fullest NeuronCore: 6.55 GiB at 4 layers. The whole
 model waits on the experts' FP8 layout: as bf16 slots they do not fit a rank.
 
 ### GLM-5.3-Flash did not move

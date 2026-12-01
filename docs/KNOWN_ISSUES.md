@@ -49,12 +49,24 @@ to move no other graph, and the DeepSeek-V4.1-Flash one until it is checked on t
 - **DeepSeek-V4.1-Flash's indexer selection assumes normal floats.** In the sort-free selection
   (`trnrt/models/dsv41_select.py`) a k-th largest score between 0 and the smallest normal fp32 can leave its search a
   few floats wide after its 48 rounds. Indexer scores are sums of products through a ReLU, at normal magnitudes or
-  exactly 0. (Its NaN scores are now read at `topk_floor` first, as the top-k form reads them; that change to the
-  `dsv41` build's graphs is not yet checked on a device.)
-- **Prompt logprobs (`SamplingParams.prompt_logprobs`) are for the engine API only**; the HTTP API refuses the field.
-  Their prefill graphs are not warmed, so compile them ahead of time with the rest. The longest-prefix-match order counts
-  cached pages such a request cannot reuse. On a model without a vocabulary-parallel head, or at tensor parallelism 1,
-  the target's rank is counted by `sampler.score_rows`, a form not yet compiled on a device.
+  exactly 0. (Its NaN scores are now read at `topk_floor` first, as the top-k form reads them, and its interval split
+  keeps a collapsed interval's end, as `trnrt/models/topk.py`'s does; those changes to the `dsv41` build's graphs are
+  not yet checked on a device.)
+- **Prompt logprobs (`SamplingParams.prompt_logprobs`) are for the engine API only**; the HTTP API refuses the field,
+  and the engine refuses them for DeepSeek-V4.1-Flash, whose fp32 vocabulary shards `trnrt/models/plp.py` does not read.
+  Their prefill graphs are neither warmed nor captured: the first scored request compiles them, so a scoring run that
+  requires cache hits fails on it. The longest-prefix-match order counts cached pages such a request cannot reuse. On a
+  model without a vocabulary-parallel head, or at tensor parallelism 1, the target's rank is counted by
+  `sampler.score_rows`, a form not yet compiled on a device. The vocabulary-parallel scorer's last top-k reads raw
+  values: a NaN row there (none has been seen) could return an id past its row, which the sampler's own top-k guards
+  against.
+- **The vocabulary-parallel sampler (`TRNRT_VP_SAMPLER`)** asks each shard for its sampling candidates
+  (`EngineConfig.sampling_candidates`, 64), so it needs that many vocabulary rows a rank (every family's build has
+  thousands). Between exactly tied top logits it can pick another of them than the full-vocabulary sampler does; both
+  pick a maximum.
+- **`tools/check_mixed.py --compare-plp` files a position under a page rung by its context plus one**, so at a rung's
+  last position it names the next rung, and it counts the first output token, which both runs take from the prefill, as
+  a comparison. The pooled statistic and its bars are defined with both.
 - **GLM-5.3's router with more than one expert group.** A padded row's group score overflows to -inf before the group
   top-k. The index is clamped, so nothing reads out of range, and GLM-5.3 has one group, so its build never takes this
   step.

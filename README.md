@@ -26,8 +26,8 @@
 
 **TrnRT** is an open inference engine for large language models on AWS Trainium. It serves an OpenAI-compatible API
 from one `trn2.48xlarge`, runs decode as NKI megakernels (about one kernel per layer half), and keeps a prefix cache
-across device and host memory. **GLM-5.3-Flash is the first supported model. Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash are experimental:
-CPU-verified, not yet run on Trainium2.**
+across device and host memory. **GLM-5.3-Flash is the first supported model. Qwen3.8-27B is in preview, served on Trainium2; GLM-5.3 and
+DeepSeek-V4.1-Flash are experimental, run on Trainium2 at their first shapes.**
 
 How we built it, with the AgentX results: [Serving GLM-5.3-Flash on one Trainium2 box with NKI layer megakernels](https://runanywhere.ai/blog/glm-5-3-flash-trainium2-nki-megakernels).
 
@@ -179,14 +179,15 @@ The full guide covers what each step needs, start-up checks, the three builds an
 |---|---|
 | **AWS Trainium2**, `trn2.48xlarge` (16 chips, 2 engines × TP 32, LNC 2) | ✅ Supported |
 | **[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)** (320B MoE, 18B active, FP8, 1M-token context) | ✅ Supported |
-| **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (dense, Gated DeltaNet and gated attention, BF16) | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
-| **[GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)** (MoE, latent attention with a sparse indexer, FP8) | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
-| **[DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)** (MoE with MXFP4 experts, compressed sparse attention, Engram) | 🧪 Experimental: CPU-verified, not yet run on Trainium2 |
+| **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (dense, Gated DeltaNet and gated attention, BF16) | 🔬 Preview: served on Trainium2 (`--preset qwen38`), checked against an fp32 reference |
+| **[GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)** (MoE, latent attention with a sparse indexer, FP8) | 🧪 Experimental: runs on Trainium2 at 4,096 tokens (`--preset glm53`) |
+| **[DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)** (MoE with MXFP4 experts, compressed sparse attention, Engram) | 🧪 Experimental: its first 4 layers run on Trainium2 (`--preset dsv41`) |
 | More open models | 🔜 Coming soon. [Request a model](https://github.com/RunanywhereAI/trnrt/issues/new?template=30-model-request.yml) |
 
 GLM-5.3-Flash is where TrnRT starts. An experimental model's code is in the tree and matches an upstream reference on
-CPU on reduced configurations, but it has not run on Trainium2 here and no device number is claimed for it: [docs/MODELS.md](docs/MODELS.md)
-says what each one has and what it still needs. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#adding-a-model-family)
+CPU on reduced configurations; it may run on Trainium2, but it has not passed every correctness check fixed in advance
+there, so no served number is claimed for it. A preview model has passed them. [docs/MODELS.md](docs/MODELS.md) says
+what each one has and what it still needs. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#adding-a-model-family)
 describes what a new model family needs.
 
 ## Benchmarks
