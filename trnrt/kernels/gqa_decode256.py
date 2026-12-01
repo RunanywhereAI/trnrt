@@ -22,7 +22,7 @@ What the wrapper does:
   - max_context_len = the longest row's context (positions.max() + 1): attention_tkg's flash-tile loop (8K-token tiles)
     then stops after the tiles holding it, its last tile placed right after them with the active slot at its end. So a
     step costs its longest row's context in 8K tiles, not the rung's: the qwen38 rungs are 32K / 128K / 256K, and the
-    AgentX replay put P90 at the 256K rung's B2 step (dev/scratch/prefill-sim/qsim.py). Every row stays exact: tiles past
+    AgentX replay put P90 at the 256K rung's B2 step (a serving simulation). Every row stays exact: tiles past
     a shorter row's position are masked for it (j < pos), as without the exit.
   - With the exit, the cache goes in as 64-token blocks (EXIT_BLOCK) and the table as [B, 4P] (page p -> 4p .. 4p + 3),
     the same bytes. Why: at page 256 with 8K flash tiles, attention_tkg cuts each block to 64 tokens itself
@@ -42,9 +42,9 @@ import torch
 
 D = 256
 EXIT_BLOCK = 64  # the block length attention_tkg cuts a 256-token page to at 8K flash tiles: passed in uncut (see above)
-EXIT_MAX_ROWS = 4  # trn2 (DEV1-MCL-C3): at B 8 the exit's loop fails neuronx-cc 2.27 at every rung (NCC_IGCA103, a skipping
+EXIT_MAX_ROWS = 4  # trn2, 30 Nov: at B 8 the exit's loop fails neuronx-cc 2.27 at every rung (NCC_IGCA103, a skipping
 #                   DMA defined inside the loop cannot spill); B 1 / 2 / 4 compiled and were bitwise the rung-wide form
-EXIT_MIN_PRIOR = 65536  # trn2 (DEV1-MCL-C2): on the 32K rung the exit saves at most one 8K tile a program, and at B 4 with a row
+EXIT_MIN_PRIOR = 65536  # trn2, 30 Nov: on the 32K rung the exit saves at most one 8K tile a program, and at B 4 with a row
 #                         past 16K it cost 0.53 ms a call against 0.45 rung-wide; on the 128K / 256K rungs it cut 0.52 -> 0.23
 #                         (B 1), 1.28 -> 0.87 (B 2, longest row 117,451 of 256K) and 2.50 -> 1.59 ms (B 4)
 EXIT_ALIGN = 2 * 8192  # the early exit needs each program's prior to be whole 8K flash tiles (attention_tkg asserts it); at LNC 2

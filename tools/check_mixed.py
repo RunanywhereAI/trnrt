@@ -474,7 +474,7 @@ def compare_plp(free_path: str, scored_path: str, page: int = 256, rungs: tuple 
         f"divergences {ndiv}, confident {len(conf)}"
     )
     print(
-        f"C3L statistic (bars: mean <= 0.03, p99 <= 0.3, no confident divergence; the needle is separate): "
+        f"decode-vs-prefill statistic (bars: mean <= 0.03, p99 <= 0.3, no confident divergence; the needle is separate): "
         f"{'PASS' if ok else 'FAIL'}"
     )
     return 0 if ok else 1

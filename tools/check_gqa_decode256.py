@@ -77,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--chain-pages", type=int, default=128)
     ap.add_argument("--chain-pool", type=int, default=1100, help="each call's cache pages (8 rows x 128 pages + spare)")
     ap.add_argument("--plant-call", type=int, default=11)
-    ap.add_argument("--bar", type=float, default=1.342e-2, help="registered: 2 E_dec, E_dec = 6.711e-3 (DEC256-C3)")
+    ap.add_argument("--bar", type=float, default=1.342e-2, help="registered: 2 E_dec, E_dec = 6.711e-3 (trn2, 30 Nov)")
     ap.add_argument("--plant-target", type=float, default=1.678e-2, help="registered: 2.5 E_dec")
     ap.add_argument("--plant-max", type=float, default=2.013e-2, help="registered: 3 E_dec")
     args = ap.parse_args(argv)
@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
         g = torch.Generator().manual_seed(args.seed)
         from torch import _dynamo
 
-        # One function recompiled per shape: dynamo's default limit (8 a code object) refused the 9th (DEC256-C1, 30 Nov).
+        # One function recompiled per shape: dynamo's default limit (8 a code object) refused the 9th (trn2, 30 Nov).
         for name in ("recompile_limit", "cache_size_limit"):
             if hasattr(_dynamo.config, name):
                 setattr(_dynamo.config, name, 256)
@@ -286,7 +286,7 @@ def chain(args, dev, opts, g, scale: float) -> int:
     within = all(e <= args.bar for e in errs)
     # The plant is sized against the fp32 oracle: at long contexts the step's own value carries ~1e-5 of the softmax, so
     # a plant's effect can sit below one bf16 ulp of the output, and a bf16-rounded oracle reads every such plant as one
-    # ulp (DEV1-MCL-CH1: unit, x10 and the planted call all 5.814e-3 = 1 ulp of 2.1e-2). Linear in v, so one unit sizes it.
+    # ulp (on trn2: unit, x10 and the planted call all 5.814e-3 = 1 ulp of 2.1e-2). Linear in v, so one unit sizes it.
     u = torch.randn(B, D, generator=g)
     clean = emulate_call(pc)
     clean32 = emulate_call(pc, fp32=True)

@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--chain-pages", type=int, default=128, help="each call's table pages (the 32K rung)")
     ap.add_argument("--chain-pool", type=int, default=160, help="each call's cache pages")
     ap.add_argument("--plant-call", type=int, default=11)
-    ap.add_argument("--bar", type=float, default=1.550e-2, help="registered: 2 E, E = 7.752e-3 (ATT256-C3, 30 Nov)")
+    ap.add_argument("--bar", type=float, default=1.550e-2, help="registered: 2 E, E = 7.752e-3 (trn2, 30 Nov)")
     ap.add_argument("--plant-target", type=float, default=1.938e-2, help="registered: 2.5 E, inside (2 E, 3 E)")
     ap.add_argument(
         "--plant-max",
@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
         g = torch.Generator().manual_seed(args.seed)
         from torch import _dynamo
 
-        # One function recompiled per shape: dynamo's default limit (8 a code object) refused the 9th (DEC256-C1, 30 Nov).
+        # One function recompiled per shape: dynamo's default limit (8 a code object) refused the 9th (trn2, 30 Nov).
         for name in ("recompile_limit", "cache_size_limit"):
             if hasattr(_dynamo.config, name):
                 setattr(_dynamo.config, name, 256)
