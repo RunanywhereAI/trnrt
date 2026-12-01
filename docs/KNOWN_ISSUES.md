@@ -46,12 +46,11 @@ where a stall would show; the build's warmups and long-context checks ran clean.
 Most of these sit in code that is compiled into device graphs. Each fix waits until it can be shown, on a device host,
 to move no other graph, and the DeepSeek-V4.1-Flash one until it is checked on the device.
 
-- **DeepSeek-V4.1-Flash's indexer selection and NaN scores.** The sort-free selection (`trnrt/models/dsv41_select.py`)
-  needs scores without NaN; its caller cleans NaN for the top-k form but not for this one. A NaN can come only from a
-  padded decode row, whose output is discarded, or from a cache row a query can reach but nothing wrote; such a row
-  selects no compressed entries. The selection also assumes normal floats: a k-th largest score between 0 and the
-  smallest normal fp32 can leave its search a few floats wide after its 48 rounds. Indexer scores are sums of products
-  through a ReLU, at normal magnitudes or exactly 0.
+- **DeepSeek-V4.1-Flash's indexer selection assumes normal floats.** In the sort-free selection
+  (`trnrt/models/dsv41_select.py`) a k-th largest score between 0 and the smallest normal fp32 can leave its search a
+  few floats wide after its 48 rounds. Indexer scores are sums of products through a ReLU, at normal magnitudes or
+  exactly 0. (Its NaN scores are now read at `topk_floor` first, as the top-k form reads them; that change to the
+  `dsv41` build's graphs is not yet checked on a device.)
 - **Prompt logprobs (`SamplingParams.prompt_logprobs`) are for the engine API only**; the HTTP API refuses the field.
   Their prefill graphs are not warmed, so compile them ahead of time with the rest. The longest-prefix-match order counts
   cached pages such a request cannot reuse. A model other than the plain decoder fails at its first prefill rather than

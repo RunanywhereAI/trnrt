@@ -104,6 +104,40 @@ def test_short_rows_take_reach_and_long_rows_the_selection(seed):
     assert (got.sum(-1) == torch.minimum(lens, torch.tensor(k))).all()  # k picks, or every reachable one
 
 
+@pytest.mark.parametrize(
+    ("row", "k", "want"),
+    [
+        ([2.0, math.nan, 3.0, -math.inf], 1, [0, 0, 1, 0]),  # unread, the NaN bounds picked index 0
+        ([-1.0, math.nan, -2.0, 5.0, -math.inf], 2, [1, 0, 0, 1, 0]),  # unread, the row selected nothing
+        ([2.0, 1.0, 3.0, -math.inf], 1, [0, 0, 1, 0]),  # the finite control
+    ],
+)
+def test_a_long_row_with_a_nan_score_still_selects_its_best_entries(row, k, want):
+    """A long row (more than k reachable entries) holding NaN, as an unwritten cache row a query can reach gives: with
+    the NaN in the bisection its bounds were NaN, and the row picked the wrong entries or none. The NaN is read at
+    topk_floor first, as safe_topk reads it, so the row keeps its k best finite entries."""
+    n = len(row)
+    score = torch.tensor(row).view(1, 1, n)
+    lens = torch.tensor([[n - 1]])
+    reach = torch.arange(n) < lens.unsqueeze(-1)
+    assert S.select_short_rows(score, reach, lens, k).view(-1).int().tolist() == want
+
+
+def test_random_long_rows_with_a_nan_pick_k_entries_as_the_reference_does():
+    g = torch.Generator().manual_seed(11)
+    for _ in range(50):
+        score, reach, lens, k = _case(int(torch.randint(0, 10_000, (1,), generator=g)), n=1, T=8, N=64)
+        long_rows = torch.nonzero(lens[0] > k).flatten()
+        if not len(long_rows):
+            continue
+        t = int(long_rows[0])
+        score[0, t, int(torch.randint(0, int(lens[0, t]), (1,), generator=g))] = math.nan
+        got = S.select_short_rows(score, reach, lens, k)
+        clean = torch.where(torch.isnan(score), torch.full_like(score, torch.finfo(torch.bfloat16).min), score)
+        assert torch.equal(got[0, t], (S.reference_mask(clean, k) & reach)[0, t])
+        assert int(got[0, t].sum()) == k
+
+
 def test_only_the_guard_keeps_the_short_rows_from_a_selection_that_drops_them(monkeypatch):
     """The positive control: a selection that picks nothing on every row. Only the guard keeps the short rows' picks."""
     score, reach, lens, k = _case(5)

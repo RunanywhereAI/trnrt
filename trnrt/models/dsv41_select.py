@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import torch
 
+from .deepseek_v41 import topk_floor
+
 BISECT_ROUNDS = 48
 FLT_MAX = float(torch.finfo(torch.float32).max)
 
@@ -137,9 +139,12 @@ def select_short_rows(score: torch.Tensor, reach: torch.Tensor, lens: torch.Tens
     is exactly the reference's pick there (every reachable entry is among its top k); the others take `topk_mask` ANDed
     with `reach`. The bisection sees zeros in the short rows, never a row with fewer than k finite scores: on trn2 it was
     clean at a 3,072-token context but NaN at 768, where every row reaches at most 384 of the 2,048 entries of the static
-    width, until the short rows took `reach`."""
+    width, until the short rows took `reach`. A NaN score (a cache row a query can reach that nothing wrote) is read at
+    `topk_floor`, as dsv41_attn.safe_topk reads it: `topk_mask` needs scores without NaN, and a NaN in a long row would
+    leave that row's selection empty."""
     short = (lens <= k).unsqueeze(-1)  # [n, T, 1]
-    picked = topk_mask(torch.where(short, torch.zeros_like(score), score), k) & reach
+    score = torch.where(torch.isnan(score), torch.full_like(score, topk_floor(score.dtype)), score)
+    picked =topk_mask(torch.where(short, torch.zeros_like(score), score), k) & reach
     return torch.where(short, reach, picked)
 
 
