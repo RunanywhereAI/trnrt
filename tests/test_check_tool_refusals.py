@@ -50,3 +50,18 @@ def test_the_chain_gate_is_not_held_to_the_regular_rungs(name, capsys):
         pytest.skip("on a Neuron host this would run the check")
     assert _tool(name).main(["--chain", "--pool", "64"]) == 2  # device setup: NO-RESULT, not a usage error
     assert capsys.readouterr().out.strip().endswith("NO-RESULT")
+
+
+@pytest.mark.parametrize("frac", [["0.5", "0.5"], ["0.8", "0.2"], ["-0.1", "0.5"], ["0.5", "1.5"]])
+def test_a_position_range_outside_the_rung_or_empty_is_refused(frac):
+    with pytest.raises(SystemExit) as e:
+        _tool("check_gqa_decode256").main(["--pos-frac", *frac])
+    assert e.value.code == 2
+
+
+@pytest.mark.parametrize(("calls", "plant"), [("16", "0"), ("16", "16"), ("0", "11"), ("-1", "11")])
+def test_a_plant_outside_the_head_chain_is_refused(calls, plant):
+    registered = ["--bar", "1e-6", "--plant-target", "1.25e-6", "--plant-max", "1.5e-6"]
+    with pytest.raises(SystemExit) as e:
+        _tool("check_head_fp32").main(["--chain", "--chain-calls", calls, "--plant-call", plant, *registered])
+    assert e.value.code == 2

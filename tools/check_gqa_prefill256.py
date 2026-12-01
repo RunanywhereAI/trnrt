@@ -269,7 +269,11 @@ def chain(args, dev, opts, g, scale: float) -> int:
         and (i == 0 or not torch.equal(og[i], og[i - 1]))
         for i in range(n)
     )
-    same = {a: all(torch.equal(x[i], og[i]) for x in (r[0],) for i in range(n)) for a, r in (("G2", G2), ("T", T))}
+    # every returned tensor, the chain's q and v as well as its output: a recompile must not move what feeds the next call
+    same = {
+        a: all(torch.equal(x[i], y[i]) for x, y in zip(r, G, strict=True) for i in range(n))
+        for a, r in (("G2", G2), ("T", T))
+    }
     errs = [share(og[i], emulate_call(i)) for i in range(n)]
     within = all(e <= args.bar for e in errs)
     # the plant, scaled on the host: attention is linear in v, so its induced share is proportional to its size

@@ -84,6 +84,8 @@ def main(argv: list[str] | None = None) -> int:
     ps, H = args.page_size, args.heads
     if not args.chain and max(args.pages) >= args.pool:  # a table of pool - 1 pages: a shorter rung than shown
         ap.error(f"--pages {max(args.pages)} needs --pool above it (page 0 is the null page), not {args.pool}")
+    if not 0 <= args.pos_frac[0] < args.pos_frac[1] <= 1:  # positions inside the rung, from a non-empty range
+        ap.error(f"--pos-frac needs 0 <= low < high <= 1, not {args.pos_frac[0]} {args.pos_frac[1]}")
 
     from trnrt import platform
 

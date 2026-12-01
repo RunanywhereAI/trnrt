@@ -3,7 +3,7 @@ shape, its error against fp32 emulation, its equality with a neutral recompile, 
 chain of calls with a plant.
 
     NEURON_RT_VISIBLE_CORES=63 python tools/check_head_fp32.py
-    NEURON_RT_VISIBLE_CORES=63 python tools/check_head_fp32.py --chain
+    NEURON_RT_VISIBLE_CORES=63 python tools/check_head_fp32.py --chain --bar B --plant-target P --plant-max M
 
 Singles: for each --shapes T:H:V (rows, hidden, this rank's vocabulary rows; defaults Qwen3.8-27B at tp 8, GLM-5.3 and an
 H 4,096 shard at tp 64), h bf16 [T, H] and w bf16 [V, H]: head_fp32.logits(h, w^T) against emulate (fp32) as a share of
@@ -16,6 +16,8 @@ T (neutral recompile), P (a plant at --plant-call: a perturbation added to h on 
 graph returns; logits are linear in h, so it is scaled on the host from G's own inputs to --plant-target). PASS iff every
 call finite, non-trivial and moved; G == G2 == T bitwise; every call within --bar of emulate on G's returned h; P equal to G
 before the plant and different at every call from it; P's planted call beyond --bar (and below --plant-max, else VOID).
+--bar, --plant-target and --plant-max (B, P, M above) have no defaults: they are 2, 2.5 and 3 E_head, the head's
+registered error, and --chain refuses to run without them.
 
 The last line printed is the verdict: PASS, FAIL or NO-RESULT. Needs the Neuron SDK image on a trn2 instance.
 """
@@ -63,6 +65,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.chain and None in (args.bar, args.plant_target, args.plant_max):
         ap.error("--chain needs --bar, --plant-target and --plant-max (the registered numbers)")
+    if args.chain and not 1 <= args.plant_call < args.chain_calls:
+        ap.error("--plant-call must be in 1 .. --chain-calls - 1")
 
     from trnrt import platform
 
