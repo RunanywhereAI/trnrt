@@ -28,7 +28,8 @@ in [RESULTS.md](RESULTS.md):
 
 ## Qwen3.8-27B: three decode graphs cannot all run in one engine
 
-On trn2 (Neuron SDK 2.32: neuronx-cc 2.27, runtime 2.34), three of Qwen3.8-27B's whole-model decode graphs cannot all
+On one trn2.48xlarge (the `qwen38` build: 8 engines of tensor parallelism 8, bf16; Neuron SDK 2.32: neuronx-cc 2.27,
+runtime 2.34), three of Qwen3.8-27B's whole-model decode graphs cannot all
 execute in one engine: the 2-row graphs of the 128- and 1,024-page rungs (32,768 and 262,144 tokens) and the 8-row graph
 of the 128-page rung. Whichever of the three executes last stalls on its first execution: every rank waits for its
 collectives ("missing collectives status", no MODEL_STOP within 31 s, Sequencer BAD_OPCODE) and the engine exits. Loading
@@ -39,6 +40,31 @@ head_dim-256 attention's early exit (`trnrt/kernels/gqa_decode256.py`) does not 
 So the `qwen38` build serves decode buckets 1 and 2 only, with at most 2 requests running per engine (`--max-running`):
 16 in flight on a box of 8 engines, the rest waiting. Each engine's warmup executes every graph it serves once, which is
 where a stall would show; the build's warmups and long-context checks ran clean.
+
+## Found in review of the model families, not yet fixed
+
+Most of these sit in code that is compiled into device graphs. Each fix waits until it can be shown, on a device host,
+to move no other graph, and the DeepSeek-V4.1-Flash one until it is checked on the device.
+
+- **DeepSeek-V4.1-Flash's indexer selection and NaN scores.** The sort-free selection (`trnrt/models/dsv41_select.py`)
+  needs scores without NaN; its caller cleans NaN for the top-k form but not for this one. A NaN can come only from a
+  padded decode row, whose output is discarded, or from a cache row a query can reach but nothing wrote; such a row
+  selects no compressed entries. The selection also assumes normal floats: a k-th largest score between 0 and the
+  smallest normal fp32 can leave its search a few floats wide after its 48 rounds. Indexer scores are sums of products
+  through a ReLU, at normal magnitudes or exactly 0.
+- **Prompt logprobs (`SamplingParams.prompt_logprobs`) are for the engine API only**; the HTTP API refuses the field.
+  Their prefill graphs are not warmed, so compile them ahead of time with the rest. The longest-prefix-match order counts
+  cached pages such a request cannot reuse. A model other than the plain decoder fails at its first prefill rather than
+  when the request is added. On a model without a vocabulary-parallel head, or at tensor parallelism 1, the target's
+  rank is counted over a boolean tensor, a form not yet compiled on a device.
+- **Qwen3.8-27B's head_dim-256 attention routes check for an FP8 cache but not for bf16.** A float32 run with
+  `TRNRT_QWEN_ATTN256_PREFILL` or `TRNRT_QWEN_ATTN256_DECODE` set (the `qwen38` build sets both) would hand a float32
+  cache to bf16-only kernels. Run float32 with both unset.
+- **`trnrt/models/gdn.py`'s docstring** still calls the Gated DeltaNet decode kernel route "not yet run on a device"; it
+  has ([RESULTS.md](RESULTS.md#qwen38-27b)).
+- **GLM-5.3's router with more than one expert group.** A padded row's group score overflows to -inf before the group
+  top-k. The index is clamped, so nothing reads out of range, and GLM-5.3 has one group, so its build never takes this
+  step.
 
 ## Prompt processing: a small share of sparse-attention selections are inexact
 
