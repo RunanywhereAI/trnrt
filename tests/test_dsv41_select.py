@@ -123,6 +123,20 @@ def test_a_long_row_with_a_nan_score_still_selects_its_best_entries(row, k, want
     assert S.select_short_rows(score, reach, lens, k).view(-1).int().tolist() == want
 
 
+@pytest.mark.parametrize("shape", [(1, 1, 4), (2, 1, 4), (1, 3, 4)])  # decode rows, and a prefill chunk's
+def test_ties_just_above_the_smallest_normal_select_exactly_k(shape):
+    """[a, b, b, -inf] with a = 2^-126 and b the next float, k 2: the mean of lo == hi == b, its ends halved apart, came
+    out as a, so lo fell below the k-th score and the row took a third entry."""
+    a = 2.0**-126
+    b = float(torch.nextafter(torch.tensor(a), torch.tensor(math.inf)))
+    s = torch.tensor([a, b, b, -math.inf]).expand(*shape).contiguous()
+    lens = torch.full(shape[:2], 3)
+    reach = torch.arange(4) < lens.unsqueeze(-1)
+    assert (S.select_short_rows(s, reach, lens, 2).int() == torch.tensor([0, 1, 1, 0])).all()
+    lo, _ = S.kth_value(s, 2)
+    assert (lo == b).all()
+
+
 def test_random_long_rows_with_a_nan_pick_k_entries_as_the_reference_does():
     g = torch.Generator().manual_seed(11)
     for _ in range(50):

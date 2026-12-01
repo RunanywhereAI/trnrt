@@ -61,7 +61,11 @@ def _split(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
         torch.where(ys > x + x, torch.sqrt(xs) * ry, x * 0.5 + ys * 0.5),
         torch.where(tiny + tiny < ys, tiny, ys * 0.5),
     )
-    return torch.where(pos | neg, torch.where(neg, -m, m), zero)
+    # as models/topk.py's _split: halving each end apart rounds below the smallest normal, so the mean of lo == hi just
+    # above it came out one float below them, and a row of [a, b, b] (b the float after a = 2^-126) selected 3 of k = 2
+    m = torch.minimum(torch.maximum(m, xs), ys)  # the means of subnormals can round outside the ends
+    m = torch.where((m == xs) & (ys > xs), ys, m)  # the mean rounded onto the lower end (e.g. FLT_MAX below an inf end)
+    return torch.where(lo == hi, lo, torch.where(pos | neg, torch.where(neg, -m, m), zero))  # collapsed: keep the end
 
 
 def _groups(rows: int, n: int) -> int:
