@@ -129,6 +129,23 @@ def test_serve_starts_one_engine_at_a_time_with_the_cache_hit_assertion(host):
         assert e.signals == [signal.SIGTERM]  # the router returned: serve stops its engines
 
 
+def test_serve_places_engines_by_their_builds_tensor_parallel_degree(host, tmp_path):
+    """Engine i's first core is i x the tp its engines run: the build's (qwen38: 8) unless --tp is given. serve's own
+    parse used the bare --tp default (32) whatever the build, so with qwen38 engine 1 started on cores 32-39 and engine 2
+    on cores 64-71, which do not exist, and was refused at its NUMA check."""
+    import json
+
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Qwen3_5ForConditionalGeneration"]}))
+    host.plan = [{}, {}, {}]
+    assert cli.cmd_serve(["--model", str(tmp_path), "--preset", "qwen38", "--engines", "3", "--device", "cpu"]) == 0
+    assert [_last(e.cmd, "--core-base") for e in host.engines] == ["0", "8", "16"]
+    host.engines.clear()
+    host.plan = [{}, {}]
+    argv = ["--model", str(tmp_path), "--preset", "qwen38", "--tp", "4", "--engines", "2", "--device", "cpu"]
+    assert cli.cmd_serve(argv) == 0
+    assert [_last(e.cmd, "--core-base") for e in host.engines] == ["0", "4"]
+
+
 def test_serve_gives_its_engines_their_whole_close_to_stop(host):
     """After their SIGTERM, the engines get ENGINE_STOP_S together, enough for an engine's whole close (its loop stop,
     then its bounded tensor-parallel stop, then its workers' terminate and kill), not 120 s each: that killed engine 0

@@ -1202,6 +1202,10 @@ def cmd_serve(argv: list[str]) -> int:
     env.setdefault("TRNRT_START_LOCK", os.path.join("/tmp", f"trnrt-start-lock-{a.port}"))  # noqa: S108
     # --engines, --startup-timeout and --timeout-keep-alive are serve's own; --allow-compile goes on: engine takes it
     engine_argv = _without(_without(_without(argv, "--engines"), "--startup-timeout"), "--timeout-keep-alive")
+    # Each engine's first core: i x the tensor-parallel degree the engines run, their build's unless --tp is given.
+    # serve's own parse does not apply the build, so a.tp is the bare default (32): with qwen38 (tp 8) engine 1 started on
+    # cores 32-39 and engine 2 on cores 64-71, which do not exist, and was refused (no rank could pin to a NUMA node).
+    tp = parse_engine_args(engine_argv).tp
     procs: list[subprocess.Popen] = []
     urls = []
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))  # unwind through the finally below
@@ -1215,7 +1219,7 @@ def cmd_serve(argv: list[str]) -> int:
                 "engine",
                 *engine_argv,
                 "--core-base",
-                str(i * a.tp),
+                str(i * tp),
                 "--port",
                 str(port),
                 "--host",
