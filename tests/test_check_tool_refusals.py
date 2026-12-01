@@ -41,3 +41,12 @@ def test_an_empty_row_selection_is_refused(flag):
     with pytest.raises(SystemExit) as e:
         _tool("check_gdn_decode").main([flag])
     assert e.value.code == 2
+
+
+@pytest.mark.parametrize("name", ["check_gqa_prefill256", "check_gqa_decode256"])
+def test_the_chain_gate_is_not_held_to_the_regular_rungs(name, capsys):
+    """--chain takes its own --chain-pages / --chain-pool, so --pages and --pool cannot refuse it."""
+    if importlib.util.find_spec("libtorch_neuronx_lite") is not None:
+        pytest.skip("on a Neuron host this would run the check")
+    assert _tool(name).main(["--chain", "--pool", "64"]) == 2  # device setup: NO-RESULT, not a usage error
+    assert capsys.readouterr().out.strip().endswith("NO-RESULT")
