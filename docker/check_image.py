@@ -106,6 +106,24 @@ def trnrt_modules():
     return f"{len(names)} modules"
 
 
+def runtime_env():
+    """What every TrnRT process does before it imports libtorch_neuronx_lite (platform.configure_runtime_env): the checks
+    below import it, and on SDK 2.34 an import without LITE_DISABLE_VENDORED_COMPILER=1 builds the second
+    nki_kernel_wrapper operator, so this runs first."""
+    from trnrt import platform
+
+    platform.configure_runtime_env()
+    return f"LITE_DISABLE_VENDORED_COMPILER={os.environ.get('LITE_DISABLE_VENDORED_COMPILER')}"
+
+
+def nki_launch_path():
+    """After the first LNL import: the operator the legacy neuron_libtorch route resolves a kernel node to is the old
+    one that wrap_nki uses (platform.check_nki_launch_path, the check every engine rank runs at start)."""
+    from trnrt import platform
+
+    return platform.check_nki_launch_path()
+
+
 def backend():
     """LNL registers "neuron_libtorch" at import only when /dev/neuron* exists (libtorch_neuronx_lite/__init__.py
     _register_compile_backends, SDK 2.32), so without a device only the function it registers is checked."""
@@ -163,6 +181,7 @@ def main() -> int:
 
     check("python", lambda: sys.version.split()[0])
     check("trnrt version", trnrt_versions)
+    check("runtime environment", runtime_env)  # before the first libtorch_neuronx_lite import below
     for dist in (
         "torch",
         "libtorch-neuronx-lite",
@@ -184,15 +203,15 @@ def main() -> int:
     check("nki.language", lambda: attr("nki.language", "ndarray", "sbuf", "psum", "shared_hbm"))
     check("nki.isa.constants.oob_mode", lambda: attr("nki.isa.constants", "oob_mode"))
     check("libtorch_neuronx_lite.nki.nki_hop.wrap_nki", lambda: attr("libtorch_neuronx_lite.nki.nki_hop", "wrap_nki"))
+    check("nki_kernel_wrapper launch path", nki_launch_path)
     check("libtorch_neuronx_lite.compile.cache", lambda: attr("libtorch_neuronx_lite.compile", "cache"))
     check(
         "libtorch_neuronx_lite.compile.backend",
-        lambda: attr(
-            "libtorch_neuronx_lite.compile.backend",
-            "_parse_compiler_args",
-            "_apply_platform_compiler_args",
-            "preprocess_and_validate_inputs",
-        ),
+        lambda: attr("libtorch_neuronx_lite.compile.backend", "_parse_compiler_args", "preprocess_and_validate_inputs"),
+    )
+    check(  # 1284: compile.backend._apply_platform_compiler_args; 4452: compile.compiler_args
+        "trnrt.compile.lnl_compat.platform_compiler_args",
+        lambda: callable(importlib.import_module("trnrt.compile.lnl_compat").platform_compiler_args),
     )
     check(
         "libtorch_neuronx_lite.compile.capture_backend",

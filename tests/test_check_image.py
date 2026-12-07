@@ -2,6 +2,7 @@
 README.md states, a wrong version fails, and transformers must have glm5_next (the Dockerfile pins one that does)."""
 
 import importlib.util
+import inspect
 import os
 import re
 import sys
@@ -70,3 +71,44 @@ def test_the_image_pins_a_transformers_with_glm5_next():
     assert set(pins) == {"transformers", "tokenizers"}, pins
     # 5.17.0 has glm5_next; the base image's 5.15.0 does not
     assert tuple(int(x) for x in pins["transformers"].split(".")) >= (5, 17, 0), pins
+
+
+def test_the_runtime_env_is_set_before_the_first_lnl_import(ci, monkeypatch):
+    """The checks import libtorch_neuronx_lite, and on SDK 2.34 the first import without the pin builds the second
+    nki_kernel_wrapper operator: main() configures the runtime env before any check that imports it."""
+    from trnrt import platform
+
+    monkeypatch.delenv("LITE_DISABLE_VENDORED_COMPILER", raising=False)
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "x")  # recorded here, put back at teardown
+    monkeypatch.setattr(platform, "_LNC", platform._LNC)
+    assert ci.runtime_env() == "LITE_DISABLE_VENDORED_COMPILER=1"
+    assert os.environ["LITE_DISABLE_VENDORED_COMPILER"] == "1"
+    main = inspect.getsource(ci.main)
+    first = main.index('check("runtime environment"')
+    lnl = [m.start() for m in re.finditer(r"libtorch_neuronx_lite|trnrt_modules|backend\b|device_graph", main)]
+    assert lnl and first < min(lnl), (first, lnl)
+
+
+def test_the_launch_path_check_is_the_platforms(ci, monkeypatch):
+    from trnrt import platform
+
+    monkeypatch.setattr(platform, "check_nki_launch_path", lambda: {"active_operator": "old"})
+    assert ci.nki_launch_path() == {"active_operator": "old"}
+
+    def refuse():
+        raise RuntimeError("nki_kernel_wrapper is not the old operator")
+
+    monkeypatch.setattr(platform, "check_nki_launch_path", refuse)
+    with pytest.raises(RuntimeError, match="not the old operator"):
+        ci.nki_launch_path()
+    main = inspect.getsource(ci.main)
+    assert main.index("nki_launch_path") > main.index("libtorch_neuronx_lite.nki.nki_hop.wrap_nki")  # after the import
+
+
+def test_check_image_requires_the_names_both_lnl_builds_have(ci):
+    """docker/check_image.py asks compile.backend for what 1284 and 4452 both have, and for lnl_compat's resolved
+    platform_compiler_args (1284: compile.backend._apply_platform_compiler_args; 4452: compile.compiler_args)."""
+    src = inspect.getsource(ci.main)
+    assert '"_apply_platform_compiler_args"' not in src
+    assert '"_parse_compiler_args", "preprocess_and_validate_inputs"' in src
+    assert 'importlib.import_module("trnrt.compile.lnl_compat").platform_compiler_args' in src
