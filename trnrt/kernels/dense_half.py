@@ -224,12 +224,17 @@ if nki is not None:
         # --- down: both tiles accumulated in one PSUM tile per HB columns (512, or all of a narrower H), fp32 out
         HB = H if H < 512 else 512
         ssb = nl.ndarray((T, H), dtype=f32, buffer=nl.sbuf)
-        dps = nl.ndarray((T, HB), dtype=f32, buffer=nl.psum)
-        for h0 in range(0, H, HB):
+        NB = 2  # PSUM tiles the blocks rotate through: a block's matmuls do not wait for the previous block's copy out
+        dps_r = (nl.ndarray((T, HB), dtype=f32, buffer=nl.psum), nl.ndarray((T, HB), dtype=f32, buffer=nl.psum))
+        for bi in range(-(-H // HB)):
+            h0 = bi * HB
+            dps = dps_r[bi % NB]
             nisa.nc_matmul(dst=dps, stationary=a0, moving=d0[:, h0:h0 + HB], accumulate=False)
             if n1:
                 nisa.nc_matmul(dst=dps, stationary=a1, moving=d1[:, h0:h0 + HB], accumulate=True)
-            nisa.tensor_copy(dst=ssb[:, h0:h0 + HB], src=dps, engine=VE)
+            # the fp32 copy PSUM -> SBUF on the Scalar engine, which has slack, not the Vector engine that runs the Sinkhorn's chain:
+            # identical to the Vector copy on all 2^32 fp32 patterns (PROGRESS: probe_copy)
+            nisa.activation(dst=ssb[:, h0:h0 + HB], op=nl.copy, data=dps)
         _piece(cp, comb_out, hc, iters, eps, skf, 2, step)  # H2
         SH.dma_static(dst=sp.ap(pattern=[[H, T], [1, H]], offset=pid * T * H), src=ssb)
         if npg > 1:  # both programs' partials written before either ends
