@@ -24,6 +24,12 @@ nothing). Neither that comparison nor the checks below have been run again on 0.
 | The benchmark runs | 6 AgentX hours and 15 8K/1K points on 25 Nov 2026, one engine each ([RESULTS.md](RESULTS.md#against-h100-and-h200-inferencex-agentx-and-8k1k)) |
 | The README's two-engine serve | End to end on CPU; the device run is pending (the benchmark runs served one engine each) |
 
+The image moved to Neuron SDK 2.34 after those runs (`docker/Dockerfile`: neuronx-cc 2.29, libtorch-neuronx-lite 2.11, nki 0.8,
+runtime 2.36). Every measurement in this repository was taken on Neuron SDK 2.32 (neuronx-cc 2.27) and is labelled so; none
+has been repeated on 2.34. Qwen3.8-27B stays on the 2.32 image, release 0.4.0's: two of its kernel routes are the
+compiler's own nkilib kernels and refuse any compiler version but 2.27.5334.0
+(`trnrt/kernels/gqa_decode256.py`, `gqa_prefill256.py`), and the checks above ran on it.
+
 At release 0.1.0, this repository passed these checks against the earlier build of TrnRT that measured the other numbers
 in [RESULTS.md](RESULTS.md):
 

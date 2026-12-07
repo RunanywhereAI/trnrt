@@ -42,4 +42,4 @@ Follow [DEPLOY.md](DEPLOY.md): build the image, build the compile cache, then se
 | NKI, the kernel language TrnRT's kernels use | [NKI documentation](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/index.html) |
 | Trainium memory hierarchy (SBUF, PSUM, HBM) | [memory hierarchy](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/nki/get-started/about/memory-hierarchy-overview.html) |
 | Profiling | [Neuron Explorer](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/tools/neuron-explorer/index.html) |
-| Neuron containers | [aws-neuron/deep-learning-containers](https://github.com/aws-neuron/deep-learning-containers) · TrnRT's base image: [pytorch-inference-vllm-neuronx](https://gallery.ecr.aws/neuron/pytorch-inference-vllm-neuronx) |
+| Neuron containers | [aws-neuron/deep-learning-containers](https://github.com/aws-neuron/deep-learning-containers) · TrnRT's image installs the Neuron packages from AWS's [apt](https://apt.repos.neuron.amazonaws.com) and [pip](https://pip.repos.neuron.amazonaws.com) repositories on Ubuntu 24.04 |
