@@ -209,7 +209,7 @@ def main() -> int:
         "libtorch_neuronx_lite.compile.backend",
         lambda: attr("libtorch_neuronx_lite.compile.backend", "_parse_compiler_args", "preprocess_and_validate_inputs"),
     )
-    check(  # 1284: compile.backend._apply_platform_compiler_args; 4452: compile.compiler_args
+    check(  # the name moved between the SDK 2.32 and 2.34 builds; lnl_compat picks the installed build's
         "trnrt.compile.lnl_compat.platform_compiler_args",
         lambda: callable(importlib.import_module("trnrt.compile.lnl_compat").platform_compiler_args),
     )

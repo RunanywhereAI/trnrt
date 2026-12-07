@@ -60,13 +60,11 @@ def test_check_nki_launch_path(monkeypatch):
     table = torch._ops._higher_order_ops
     monkeypatch.setitem(table, "nki_kernel_wrapper", old)
 
-    ns.nki_kernel_wrapper = (
-        old  # the environment-switch route: the old operator in both, the vendored nki_hop not loaded
-    )
+    ns.nki_kernel_wrapper = old  # the old operator in both lookups, the other operator's module not loaded
     ev = platform.check_nki_launch_path()
     assert ev["active_operator"] == platform.LNL_OLD_NKI_HOP and ev["vendored_nki_hop_loaded"] is False
 
-    # the rebinding route: the vendored module IS loaded, both lookups point at the old operator: not a failure
+    # the other operator's module is loaded, both lookups point at the old operator: not a failure
     monkeypatch.setitem(sys.modules, platform.LNL_NEW_NKI_HOP, types.ModuleType(platform.LNL_NEW_NKI_HOP))
     assert platform.check_nki_launch_path()["vendored_nki_hop_loaded"] is True
     monkeypatch.delitem(sys.modules, platform.LNL_NEW_NKI_HOP)

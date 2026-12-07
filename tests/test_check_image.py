@@ -106,8 +106,8 @@ def test_the_launch_path_check_is_the_platforms(ci, monkeypatch):
 
 
 def test_check_image_requires_the_names_both_lnl_builds_have(ci):
-    """docker/check_image.py asks compile.backend for what 1284 and 4452 both have, and for lnl_compat's resolved
-    platform_compiler_args (1284: compile.backend._apply_platform_compiler_args; 4452: compile.compiler_args)."""
+    """docker/check_image.py asks compile.backend for the names both SDK builds have, and for lnl_compat's resolved
+    platform_compiler_args."""
     src = inspect.getsource(ci.main)
     assert '"_apply_platform_compiler_args"' not in src
     assert '"_parse_compiler_args", "preprocess_and_validate_inputs"' in src

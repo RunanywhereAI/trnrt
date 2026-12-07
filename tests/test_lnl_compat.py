@@ -1,8 +1,8 @@
-"""trnrt/compile/lnl_compat.py: the libtorch_neuronx_lite names that moved between LNL 1284 (SDK 2.32) and LNL 4452 (SDK 2.34),
-resolved in one place for the host code that calls them (the graph key and the capture). On the host, with stand-ins for the
-two builds' modules in sys.modules (the real package is never touched, so the file is skipped where it is installed): the
-platform arguments come from the old function on 1284 and from the scoped-then-platform pair on 4452, the capture and the
-cache key take them only through here, and the capture reads setup_workdir_common's result as 3 items or 4."""
+"""trnrt/compile/lnl_compat.py: the libtorch_neuronx_lite names that moved between the SDK 2.32 build (1284) and the SDK 2.34
+build (4452), picked once for the host code that calls them (the graph key and the capture). On the host, with stand-ins
+for the two builds' modules in sys.modules (the real package is never touched, so the file is skipped where it is
+installed): the platform arguments come from the installed build's names, the capture and the cache key take them only
+through here, and the capture reads setup_workdir_common's result as 3 items or 4."""
 
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ def _src(rel: str) -> str:
 
 def test_capture_and_cache_name_no_moved_lnl_function():
     """Neither module imports the names LNL moved (they go through lnl_compat), and the capture reads
-    setup_workdir_common's result as `workdir, key, base, *_` (LNL 4452 returns a fourth item)."""
+    setup_workdir_common's result as `workdir, key, base, *_` (the SDK 2.34 build returns a fourth item)."""
     for rel in ("compile/capture.py", "compile/cache.py"):
         src = _src("trnrt/" + rel)
         assert "_apply_platform_compiler_args" not in src.replace("lnl_compat", ""), rel

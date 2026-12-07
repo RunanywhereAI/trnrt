@@ -110,36 +110,29 @@ def nki_grid() -> int:
     return _LNC
 
 
-# SDK 2.34's libtorch_neuronx_lite (LNL 2.11.0.1.0.4089 and 4452) builds TWO operators named
-# torch.ops.higher_order.nki_kernel_wrapper: the old one in libtorch_neuronx_lite.nki.nki_hop, which every
-# trnrt kernel's `wrap_nki` import and LNL's legacy "neuron_libtorch" route use, and the new one in the vendored
-# libtorch_neuronx_lite._compiler.nki_hop, built last at import so it takes the name. The legacy route resolves
-# a kernel node by that name and ran the new operator (no XLA lowering, a different kernel registry):
-# `KeyError: 'data'` in merge_tensor_constant_args, `Compilation failed - terminating process for cleanup`
-# (SDK 2.34 smoke on trn2.48xlarge, 2026-12-05). LNL builds the new operator only by importing
-# `_compiler`, and `LITE_DISABLE_VENDORED_COMPILER=1` set before the first import skips that
-# (libtorch_neuronx_lite/__init__.py), leaving the old operator alone, the SDK 2.32 shape. LNL ends with Neuron
-# 2.34; builds before the vendored compiler ignore the variable.
+# SDK 2.34's libtorch_neuronx_lite has two operators named torch.ops.higher_order.nki_kernel_wrapper; trnRT's kernels need
+# the one in libtorch_neuronx_lite.nki.nki_hop. Observed on trn2.48xlarge with SDK 2.34 (2026-12-05): without the switch
+# below, the legacy neuron_libtorch route ran the other operator and the compile failed with `KeyError: 'data'` and
+# `Compilation failed - terminating process for cleanup`. LITE_DISABLE_VENDORED_COMPILER=1, set before the first import
+# of libtorch_neuronx_lite, keeps the old operator live; check_nki_launch_path checks that by identity at start.
 LNL_OLD_NKI_HOP = "libtorch_neuronx_lite.nki.nki_hop"
 LNL_NEW_NKI_HOP = "libtorch_neuronx_lite._compiler.nki_hop"
 
 
 def pin_nki_launch_path() -> None:
     """Call before libtorch_neuronx_lite is imported, in every process that imports it (server rank, spawned
-    rank, capture process): keep LNL from building the new nki_kernel_wrapper operator over the old one the
-    kernels and the legacy route use. Forced, not setdefault: with the variable at 0 the engine cannot launch an
-    NKI kernel, and check_nki_launch_path says so at start."""
+    rank, capture process): set LITE_DISABLE_VENDORED_COMPILER=1 so the nki_kernel_wrapper operator the kernels use stays
+    live. Forced, not setdefault: with the variable at 0 the engine cannot launch an NKI kernel, and
+    check_nki_launch_path says so at start."""
     os.environ["LITE_DISABLE_VENDORED_COMPILER"] = "1"
 
 
 def check_nki_launch_path() -> dict:
-    """After libtorch_neuronx_lite is imported: the operator the legacy neuron_libtorch route resolves a kernel node to must be
-    the OLD one, the object in libtorch_neuronx_lite.nki.nki_hop. Both lookups are checked by identity, since either can be
-    the stale one (torch.ops.higher_order caches the object on first access, the by-name table is overwritten by each
-    construction): torch._ops._higher_order_ops["nki_kernel_wrapper"] and torch.ops.higher_order.nki_kernel_wrapper. Raises
+    """After libtorch_neuronx_lite is imported: the nki_kernel_wrapper operator torch resolves must be the one in
+    libtorch_neuronx_lite.nki.nki_hop. Both of torch's lookups are checked by identity, since either can hold the other
+    operator: torch._ops._higher_order_ops["nki_kernel_wrapper"] and torch.ops.higher_order.nki_kernel_wrapper. Raises
     at start instead of after a long compile ends in `Compilation failed - terminating process for cleanup`. Returns the
-    evidence for the log: whether the vendored compiler's nki_hop is loaded is NOT a failure by itself (a rebinding of the name
-    leaves it loaded and is a valid route), it is only extra evidence for the environment-switch route."""
+    evidence for the log; whether the other operator's module is loaded is not a failure by itself."""
     import importlib
     import sys
 

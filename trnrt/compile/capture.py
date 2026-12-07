@@ -598,7 +598,7 @@ def capture_graph(gm, example_inputs, options: dict):
     keep, _ = _detect_duplicate_inputs(example_inputs)
     gm, inputs = preprocess_and_validate_inputs(gm, example_inputs, options)
     options = platform_compiler_args(options)
-    workdir, key, base, *_ = setup_workdir_common(gm, inputs, options, per_rank=False)  # LNL 4452 adds a 4th item
+    workdir, key, base, *_ = setup_workdir_common(gm, inputs, options, per_rank=False)  # the SDK 2.34 build returns a fourth item
     meta_path = os.path.join(workdir, ".artifact_metadata_v0.json")
     if not os.path.exists(os.path.join(workdir, "graph.hlo")) or not os.path.exists(meta_path):
         # Lower in a private directory and rename it into place: the other ranks' capture
