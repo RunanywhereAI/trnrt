@@ -1,8 +1,9 @@
 """The Neuron SDK inside an image, as one JSON object: its Python distributions and the runtime's Debian packages.
 
 benchmarks/versions.sh runs this inside the container (`docker run -i ... python3 - < image_versions.py`), so it is
-stdlib only. It exits nonzero when a distribution is not installed or no aws-neuronx-* package is found, so a result
-never cites an empty or partial SDK inventory.
+stdlib only. It exits nonzero when a distribution is not installed or the runtime or collectives package (the two
+aws-neuronx-* packages the image installs, whose versions a result cites) is missing, so a result never cites an empty
+or partial SDK inventory.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ import subprocess
 import sys
 
 NAMES = ("trnrt", "neuronx-cc", "libtorch-neuronx-lite", "nki", "torch", "transformers")
+# Debian packages every TrnRT image has, by name
+REQUIRED_DEBS = ("aws-neuronx-runtime-lib", "aws-neuronx-collectives")
 
 
 def python_versions(version=m.version) -> dict[str, str | None]:
@@ -27,7 +30,8 @@ def python_versions(version=m.version) -> dict[str, str | None]:
 
 
 def deb_versions(run=subprocess.run) -> dict[str, str]:
-    """The installed aws-neuronx-* Debian packages and their versions; SystemExit if there are none."""
+    """The installed aws-neuronx-* Debian packages and their versions; SystemExit if there are none or the runtime or
+    collectives package is missing."""
     try:
         r = run(
             ["dpkg-query", "-W", "-f", "${db:Status-Abbrev}\t${Package}\t${Version}\n", "aws-neuronx-*"],
@@ -49,6 +53,9 @@ def deb_versions(run=subprocess.run) -> dict[str, str]:
         raise SystemExit(
             f"image_versions: no aws-neuronx-* package installed (dpkg-query status {r.returncode}: {why})"
         )
+    absent = [n for n in REQUIRED_DEBS if n not in debs]
+    if absent:
+        raise SystemExit(f"image_versions: not installed in the image: {', '.join(absent)}")
     return debs
 
 
