@@ -257,6 +257,8 @@ def build_shard(cfg: EngineConfig, path: str, num_pages: int, rank: int = 0):
         platform.configure_runtime_env()  # NEURON_LOGICAL_NC_CONFIG, before the runtime
         import libtorch_neuronx_lite  # noqa: F401  registers the "neuron" device
 
+        platform.check_nki_launch_path()  # every rank: the old nki_kernel_wrapper operator, or stop here
+
         if rank == 0:
             logger.info("trnrt platform %s", platform.check_runtime())
 

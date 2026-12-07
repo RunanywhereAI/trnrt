@@ -702,6 +702,8 @@ def capture_rank(rank: int, cfg, shape_dir: str, target: str, out: str, cache_ro
     platform.configure_runtime_env()
     import libtorch_neuronx_lite  # noqa: F401
 
+    platform.check_nki_launch_path()
+
     from ..config import ModelConfig
     from ..engine.engine import build_shard, pool_pages
 

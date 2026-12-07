@@ -292,6 +292,9 @@ def numa_pin(rank: int, core_base: int, devices: list[dict] | None = None, world
 def neuron_env(rank: int, port: int, core_base: int, world: int | None = None) -> None:
     """Must run before libtorch_neuronx_lite is imported in this process. `world`: rank 0 passes the engine's tp, for
     numa_pin's NUMA-PIN line."""
+    from .. import platform
+
+    platform.pin_nki_launch_path()  # LNL's old nki_kernel_wrapper operator, before this process imports LNL
     os.environ["NEURON_RT_VISIBLE_CORES"] = str(core_base + rank)
     os.environ["NEURON_RT_ROOT_COMM_ID"] = f"127.0.0.1:{port + 1}"
     numa_pin(rank, core_base, world=world)

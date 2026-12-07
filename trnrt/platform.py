@@ -110,10 +110,63 @@ def nki_grid() -> int:
     return _LNC
 
 
+# SDK 2.34's libtorch_neuronx_lite (LNL 2.11.0.1.0.4089 and 4452) builds TWO operators named
+# torch.ops.higher_order.nki_kernel_wrapper: the old one in libtorch_neuronx_lite.nki.nki_hop, which every
+# trnrt kernel's `wrap_nki` import and LNL's legacy "neuron_libtorch" route use, and the new one in the vendored
+# libtorch_neuronx_lite._compiler.nki_hop, built last at import so it takes the name. The legacy route resolves
+# a kernel node by that name and ran the new operator (no XLA lowering, a different kernel registry):
+# `KeyError: 'data'` in merge_tensor_constant_args, `Compilation failed - terminating process for cleanup`
+# (SDK 2.34 smoke on trn2.48xlarge, 2026-12-05). LNL builds the new operator only by importing
+# `_compiler`, and `LITE_DISABLE_VENDORED_COMPILER=1` set before the first import skips that
+# (libtorch_neuronx_lite/__init__.py), leaving the old operator alone, the SDK 2.32 shape. LNL ends with Neuron
+# 2.34; builds before the vendored compiler ignore the variable.
+LNL_OLD_NKI_HOP = "libtorch_neuronx_lite.nki.nki_hop"
+LNL_NEW_NKI_HOP = "libtorch_neuronx_lite._compiler.nki_hop"
+
+
+def pin_nki_launch_path() -> None:
+    """Call before libtorch_neuronx_lite is imported, in every process that imports it (server rank, spawned
+    rank, capture process): keep LNL from building the new nki_kernel_wrapper operator over the old one the
+    kernels and the legacy route use. Forced, not setdefault: with the variable at 0 the engine cannot launch an
+    NKI kernel, and check_nki_launch_path says so at start."""
+    os.environ["LITE_DISABLE_VENDORED_COMPILER"] = "1"
+
+
+def check_nki_launch_path() -> dict:
+    """After libtorch_neuronx_lite is imported: the operator the legacy neuron_libtorch route resolves a kernel node to must be
+    the OLD one, the object in libtorch_neuronx_lite.nki.nki_hop. Both lookups are checked by identity, since either can be
+    the stale one (torch.ops.higher_order caches the object on first access, the by-name table is overwritten by each
+    construction): torch._ops._higher_order_ops["nki_kernel_wrapper"] and torch.ops.higher_order.nki_kernel_wrapper. Raises
+    at start instead of after a long compile ends in `Compilation failed - terminating process for cleanup`. Returns the
+    evidence for the log: whether the vendored compiler's nki_hop is loaded is NOT a failure by itself (a rebinding of the name
+    leaves it loaded and is a valid route), it is only extra evidence for the environment-switch route."""
+    import importlib
+    import sys
+
+    import torch
+
+    old = importlib.import_module(LNL_OLD_NKI_HOP).nki_kernel_wrapper
+    live = {"torch._ops._higher_order_ops": torch._ops._higher_order_ops.get("nki_kernel_wrapper"),
+            "torch.ops.higher_order": getattr(torch.ops.higher_order, "nki_kernel_wrapper", None)}
+    vendored = LNL_NEW_NKI_HOP in sys.modules
+    stale = [k for k, v in live.items() if v is not old]
+    if stale:
+        raise RuntimeError(
+            f"nki_kernel_wrapper is not {LNL_OLD_NKI_HOP}.nki_kernel_wrapper in {', '.join(stale)} "
+            f"({[type(live[k]).__module__ for k in stale]}); {LNL_NEW_NKI_HOP} loaded: {vendored}. The legacy neuron_libtorch "
+            "route would resolve trnRT's NKI kernels to the vendored compiler's operator and fail at compile (KeyError 'data'). "
+            "Set LITE_DISABLE_VENDORED_COMPILER=1 before the first import of libtorch_neuronx_lite "
+            "(trnrt.platform.pin_nki_launch_path) and do not import libtorch_neuronx_lite._compiler")
+    return {"active_operator": LNL_OLD_NKI_HOP, "vendored_nki_hop_loaded": vendored,
+            "env_switch": os.environ.get("LITE_DISABLE_VENDORED_COMPILER")}
+
+
 def configure_runtime_env() -> None:
-    """Call before libtorch_neuronx_lite is imported. On trn2 sets NEURON_LOGICAL_NC_CONFIG to the LNC that
-    neuronx_cc_args passes to the compiler; off Neuron (CPU tests) the grid is 1."""
+    """Call before libtorch_neuronx_lite is imported. Keeps LNL's old nki_kernel_wrapper operator live
+    (pin_nki_launch_path). On trn2 sets NEURON_LOGICAL_NC_CONFIG to the LNC that neuronx_cc_args passes to the
+    compiler; off Neuron (CPU tests) the grid is 1."""
     global _LNC
+    pin_nki_launch_path()
     t = target()
     if t is not None:
         family_of(t)
@@ -178,6 +231,7 @@ def runtime_target() -> str:
 def check_runtime() -> dict:
     """After libtorch_neuronx_lite is imported: the runtime's target must be trn2, the family this module set the
     LNC for."""
+    check_nki_launch_path()
     p = detect()
     rt = runtime_target()
     if p is not None and not rt.startswith(FAMILY):
