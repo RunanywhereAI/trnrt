@@ -139,8 +139,8 @@ def test_nki_simulator_fused_drain(B, grid, monkeypatch):
 
 @pytest.mark.skipif(not NKI, reason="needs the NKI package (Neuron venv)")
 @pytest.mark.parametrize("pc", [2, 3])
-def test_trn2_parser_takes_the_kernel(pc, monkeypatch):
-    """The trn2 parser frontend (the compile's first stage, stricter than nki.simulate) takes the fused kernel at the
+def test_trn2_frontend_takes_the_kernel(pc, monkeypatch):
+    """The trn2 tracer frontend (the compile's first stage, stricter than nki.simulate) takes the fused kernel at the
     served shapes' form."""
     import ml_dtypes
     from nki.compiler.frontend import FrontendKind, source_to_mlir
@@ -159,7 +159,7 @@ def test_trn2_parser_takes_the_kernel(pc, monkeypatch):
         return v.float().numpy().astype(ml_dtypes.bfloat16) if v.dtype == torch.bfloat16 else v.numpy()
 
     kw = {k: np_(v) for k, v in a.items()}
-    assert str(source_to_mlir(md.kernel(), **kw, target="trn2", frontend=FrontendKind.PARSER))
+    assert str(source_to_mlir(md.kernel(), **kw, target="trn2", frontend=FrontendKind.TRACER))
 
 
 if __name__ == "__main__":

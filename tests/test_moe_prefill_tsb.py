@@ -1,6 +1,6 @@
 """TSB, the prefill MoE's token scatter built in SBUF (kernels/moe_prefill_tsb.py), the served prefill MoE kernel: its own
-REV beside moe_prefill's and MDR's, MDR's inputs, the dispatch takes it from MOE_PREFILL_MIN_TOKENS rows, the trn2 parser
-takes the kernel, and under the NKI simulator its output is MDR's bit for bit (ts is the scatter's, exactly), on uniform
+REV beside moe_prefill's and MDR's, MDR's inputs, the dispatch takes it from MOE_PREFILL_MIN_TOKENS rows, the trn2 tracer
+frontend takes the kernel, and under the NKI simulator its output is MDR's bit for bit (ts is the scatter's, exactly), on uniform
 and skewed routing, at both block sizes and both grids."""
 
 import importlib.util
@@ -85,7 +85,7 @@ def test_nki_simulator_tsb_is_mdr_bit_for_bit(B, grid, skew, monkeypatch):
 
 
 @pytest.mark.skipif(not NKI, reason="needs the NKI package (Neuron venv)")
-def test_trn2_parser_takes_the_kernel(monkeypatch):
+def test_trn2_frontend_takes_the_kernel(monkeypatch):
     import ml_dtypes
     from nki.compiler.frontend import FrontendKind, source_to_mlir
 
@@ -98,5 +98,5 @@ def test_trn2_parser_takes_the_kernel(monkeypatch):
         return v.float().numpy().astype(ml_dtypes.bfloat16) if v.dtype == torch.bfloat16 else v.numpy()
 
     assert str(
-        source_to_mlir(tb.kernel(), **{k: np_(v) for k, v in a.items()}, target="trn2", frontend=FrontendKind.PARSER)
+        source_to_mlir(tb.kernel(), **{k: np_(v) for k, v in a.items()}, target="trn2", frontend=FrontendKind.TRACER)
     )
