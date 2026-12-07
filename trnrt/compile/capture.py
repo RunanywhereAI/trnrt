@@ -560,13 +560,13 @@ def _hlo_outputs(hlo_path: str):
 
 def _write_command(workdir: str, key: str, options: dict) -> None:
     """command.txt as LNL compile/backend.py neuroncc_compile writes it (shlex.join of the command)."""
-    from libtorch_neuronx_lite.compile.backend import _parse_compiler_args
     from libtorch_neuronx_lite.compile.platform import resolve_target
 
     from .cache import HLO, LOG, neff_name
     from .farm import compiler_command
+    from .lnl_compat import parse_compiler_args
 
-    args = _parse_compiler_args(options.get("compiler_args", ""))
+    args = parse_compiler_args(options.get("compiler_args", ""))
     target = resolve_target(args)
     if "--target" in args:
         i = args.index("--target")
@@ -580,13 +580,11 @@ def _write_command(workdir: str, key: str, options: dict) -> None:
 def capture_graph(gm, example_inputs, options: dict):
     """The capture half of LNL's compile(): key, HLO, metadata, command; no neuronx-cc."""
     from libtorch_neuronx_lite.compile import cache
-    from libtorch_neuronx_lite.compile.backend import (
-        _apply_platform_compiler_args,
-        _detect_duplicate_inputs,
-        preprocess_and_validate_inputs,
-    )
+    from libtorch_neuronx_lite.compile.backend import _detect_duplicate_inputs, preprocess_and_validate_inputs
     from libtorch_neuronx_lite.compile.capture_backend import run_fx_to_hlo_pipeline, setup_workdir_common
     from libtorch_neuronx_lite.compile.schema import create_metadata
+
+    from .lnl_compat import platform_compiler_args
 
     # compile() registers LNL's collective lowerings before it lowers anything (backend.py: "Ensure
     # collective kernels are registered"); without them torch_xla lowers _c10d_functional.all_reduce
@@ -599,8 +597,8 @@ def capture_graph(gm, example_inputs, options: dict):
         pass
     keep, _ = _detect_duplicate_inputs(example_inputs)
     gm, inputs = preprocess_and_validate_inputs(gm, example_inputs, options)
-    options = _apply_platform_compiler_args(options)
-    workdir, key, base = setup_workdir_common(gm, inputs, options, per_rank=False)
+    options = platform_compiler_args(options)
+    workdir, key, base, *_ = setup_workdir_common(gm, inputs, options, per_rank=False)  # LNL 4452 adds a 4th item
     meta_path = os.path.join(workdir, ".artifact_metadata_v0.json")
     if not os.path.exists(os.path.join(workdir, "graph.hlo")) or not os.path.exists(meta_path):
         # Lower in a private directory and rename it into place: the other ranks' capture

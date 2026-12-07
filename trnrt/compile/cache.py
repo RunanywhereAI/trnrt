@@ -150,12 +150,14 @@ def write_marker(entry: str, neff_size: int) -> None:
 
 def cache_key(gm, example_inputs, options: dict) -> str:
     """LNL's cache key for a graph, computed as compile() computes it (libtorch_neuronx_lite
-    compile/backend.py: preprocess_and_validate_inputs, _apply_platform_compiler_args,
+    compile/backend.py: preprocess_and_validate_inputs, the platform compiler args (trnrt/compile/lnl_compat.py),
     cache.create_cache_hash), on a copy, so the graph LNL then receives is untouched."""
     import copy
 
     from libtorch_neuronx_lite.compile import cache
-    from libtorch_neuronx_lite.compile.backend import _apply_platform_compiler_args, preprocess_and_validate_inputs
+    from libtorch_neuronx_lite.compile.backend import preprocess_and_validate_inputs
+
+    from .lnl_compat import platform_compiler_args
 
     gm2, inputs = preprocess_and_validate_inputs(copy.deepcopy(gm), list(example_inputs), options)
-    return cache.create_cache_hash(gm2, inputs, _apply_platform_compiler_args(options))
+    return cache.create_cache_hash(gm2, inputs, platform_compiler_args(options))
