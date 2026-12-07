@@ -426,8 +426,9 @@ if nki is not None:
         # This program's share of the tiles that always run: all of them (one program), else the first or
         # the second half (every tile costs the same, empty ones included).
         t_lo, t_hi = (0, T1) if npg == 1 else ((0, (T1 + 1) // 2) if pid == 0 else ((T1 + 1) // 2, T1))
-        for i in range(t_lo - PF, t_hi + 3):
-            _tile_step(S, accr, i, t_lo, t_hi)
+        with nl.no_reorder():
+            for i in range(t_lo - PF, t_hi + 3):
+                _tile_step(S, accr, i, t_lo, t_hi)
         if T1 < NTL:
             # The tiles past T1 in segments of skp, each its own pipeline (prologue to epilogue) in a device
             # loop of trip count f[s] = [first tile of segment s < U / G], U the routing's block count
@@ -517,8 +518,9 @@ if nki is not None:
                 for g in range(S["G"]):  # RK
                     row.append(nl.ndarray((128, S["B"]), dtype=S["f32"], buffer=nl.psum))  # RK
                 accs.append(row)  # RK
-        for i in range(lo - S["PF"], hi + 3):
-            _tile_step(S, accs, i, lo, hi)
+        with nl.no_reorder():
+            for i in range(lo - S["PF"], hi + 3):
+                _tile_step(S, accs, i, lo, hi)
 
     def _stage_b(S, acc, sgs, tb, c4):
         """Stage B of tile tb, round c4: four gate_up tiles of each block, accumulated in PSUM (dq) or
@@ -550,21 +552,26 @@ if nki is not None:
                     nisa.nc_matmul(dst=acc[g], stationary=wqr[tb % 2][g][:, c, :],
                                    moving=xtr[tb % 2][:, c, g * B:(g + 1) * B], accumulate=(c > 0))
             return
+        # The scaled sums of the G blocks are issued tile-major (j, then g): the G accumulators' chains alternate, so a
+        # Vector instruction does not wait on the one before it (same operations, same order on each accumulator).
+        pgl = []
         for g in range(G):  # four tiles per block, scaled
             wf = wr[tb % NW][g].view(fp8)
-            sg = sgs[g]  # [128 o, CT] tile scales
             pg = nl.ndarray((128, 4, B), dtype=f32, buffer=nl.psum)
             for j in range(4):  # accumulate=False: the default (None) accumulates onto a reused tile
                 c = c4 * 4 + j
                 nisa.nc_matmul(dst=pg[:, j, :], stationary=wf[:, c * 128:(c + 1) * 128],
                                moving=xtr[tb % 2][:, c, g * B:(g + 1) * B], accumulate=False)
-            for j in range(4):
+            pgl.append(pg)
+        for j in range(4):
+            for g in range(G):
+                sg = sgs[g]
                 c = c4 * 4 + j
                 if c == 0:
-                    nisa.tensor_scalar(dst=acc[g], data=pg[:, j, :], op0=nl.multiply,
+                    nisa.tensor_scalar(dst=acc[g], data=pgl[g][:, j, :], op0=nl.multiply,
                                        operand0=sg[:, 0:1], engine=nisa.vector_engine)
                 else:
-                    nisa.scalar_tensor_tensor(dst=acc[g], data=pg[:, j, :], op0=nl.multiply,
+                    nisa.scalar_tensor_tensor(dst=acc[g], data=pgl[g][:, j, :], op0=nl.multiply,
                                               operand0=sg[:, c:c + 1], op1=nl.add, operand1=acc[g])
 
     def _tile_step(S, accr, i, lo, hi):
