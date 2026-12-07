@@ -2262,20 +2262,24 @@ if nki is not None:  # D2v2's kernel: its own block and revision (REV2), so no o
                 if G[k][2] == 0 and G[k][0] > 0:
                     _ix_row_setup(X, G[k][0], G[k][1])
                 _ix_gather(X, k)
-        for n in range(len(QS) + LAG):
-            if n < len(QS):
-                k = QS[n][0]
-                if QS[n][4] == 0 and k + PRE < len(G):
-                    if G[k + PRE][2] == 0:
-                        _ix_row_setup(X, G[k + PRE][0], G[k + PRE][1])
-                    _ix_gather(X, k + PRE)
-                _ix_stage_a(X, n)
-            if n >= LAG:
-                m = n - LAG
-                _ix_stage_b(X, m)
-                if QS[m][3] == NG - 1 and QS[m][4] == PPP // 4 - 1:  # the row's scores are complete: keep them
-                    nisa.tensor_copy(dst=SALL[QS[m][1]], src=Sr[QS[m][1] % 3], engine=VE)
-                    nisa.tensor_copy(dst=SS[:, QS[m][1], :], src=Sr[QS[m][1] % 3], engine=VE)
+        # nl.no_reorder: neuronx-cc 2.29's scheduler moves this scoring pipeline's engine work (2.27 kept program order); the
+        # program order below is the pipeline's own (stage a of unit n, stage b of unit n - LAG). Same bits, device time of the
+        # served-shape cases -9 to -17 % on SDK 2.34 (profiler total_time, ABAB against the unchanged kernel, 5 cases).
+        with nl.no_reorder():
+            for n in range(len(QS) + LAG):
+                if n < len(QS):
+                    k = QS[n][0]
+                    if QS[n][4] == 0 and k + PRE < len(G):
+                        if G[k + PRE][2] == 0:
+                            _ix_row_setup(X, G[k + PRE][0], G[k + PRE][1])
+                        _ix_gather(X, k + PRE)
+                    _ix_stage_a(X, n)
+                if n >= LAG:
+                    m = n - LAG
+                    _ix_stage_b(X, m)
+                    if QS[m][3] == NG - 1 and QS[m][4] == PPP // 4 - 1:  # the row's scores are complete: keep them
+                        nisa.tensor_copy(dst=SALL[QS[m][1]], src=Sr[QS[m][1] % 3], engine=VE)
+                        nisa.tensor_copy(dst=SS[:, QS[m][1], :], src=Sr[QS[m][1] % 3], engine=VE)
         if len(rows) > 0:
             # constants: the selection's, the identities and triangles, iotas (exact integers in fp32)
             wio, po, TG, bits = _topk_consts(NT, 128, 7)
