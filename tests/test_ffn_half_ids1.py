@@ -1,7 +1,7 @@
 """kernels/ffn_half_pb.py's two exact reorders of the FFN half, served (IDS1 and XC1 True), on the host by the source:
-- IDS1: one early block, right after the id clamp, whose e_sb statements are the late block's verbatim and whose prologue
-  loads are the loop's load body verbatim for groups 0 .. min(PD, NL) - 1; the loop then loads PD .. NL - 1 with the
-  same body; together they issue every group's loads once (checked by enumeration);
+- IDS1: the ids path right after the id clamp and the ring's first loads ahead of the shared expert. The served body does
+  both unconditionally (half_body_pb is pinned to it), so the constant is only read by ffn_half.run's router-split refusal;
+  the order issues every group's loads once (checked by enumeration);
 - XC1: _norm_xc's k-major branch runs the h-layout ops on xk (the multiply by r, the optional bf16 rounding, the weight
   product, the row isolation), with post_norm read k-major, and builds xc with the h-layout path's copy pattern;
 - the ring's loads are hardware-DGE gathers (GATHER_HW) in both places.
@@ -36,50 +36,30 @@ def test_the_served_forms():
     assert FB.SS_XLA  # XC1 reuses that expansion
 
 
-def _late_esb(f) -> list[str]:
-    """The late e_sb statements: mi's (in its `not IDS1` guard) and ones_c .. e_sb's copy (in the other)."""
-    gs = [g for g in _ifs(f, "not IDS1") if not any(isinstance(s, ast.If) for s in g.body)]
-    assert len(gs) == 3  # mi, ones_c .. e_sb, bufs
-    return [ast.unparse(s) for g in gs[:2] for s in g.body]
-
-
-def test_ids1_block_is_the_late_statements_moved():
+def test_ids1_is_the_served_order_now():
+    """The served body (moe_half.half_body, which half_body_pb is pinned to statement for statement) issues the ids path
+    right after the id clamp (not with the router split) and the first NR groups' loads ahead of the shared expert: IDS1's
+    reorder is the body's own order, its branches are gone, and the kernel no longer reads the constant."""
     f = _fn("half_body_pb")
-    early = _ifs(f, "IDS1")
-    assert len(early) == 1 and not early[0].orelse
-    body = early[0].body
-    seq = [ast.unparse(s) for s in f.body]  # placed right after the id clamp, before tv
-    i = seq.index(ast.unparse(early[0]))
-    assert seq[i - 1].startswith("nisa.tensor_scalar(dst=i8f, data=i8f, op0=nl.maximum")
-    assert seq[i + 1].startswith("tv = nl.ndarray((T, KTOP)")
-    got = [ast.unparse(s) for s in body]
-    assert got[:9] == _late_esb(f)  # mi, ones_c, pe, e_sb: verbatim
-    late_bufs = [g for g in _ifs(f, "not IDS1") if not any(isinstance(s, ast.If) for s in g.body)][2]
-    assert ast.unparse(ast.parse(got[9]).body[0].value) == ast.unparse(late_bufs.body[0].value)  # the five buffers[:NR]
-    loop = body[10]
-    assert (
-        isinstance(loop, ast.For)
-        and ast.unparse(loop.iter) == "range(min(PD, NL))"
-        and ast.unparse(loop.target) == "gl"
-    )
-    guard = next(g for g in _ifs(f, "not IDS1") if any(isinstance(s, ast.If) for s in g.body))
-    late_load = guard.body[0]
-    assert ast.unparse(late_load.test) == "0 <= gl < NL"
-    elif_ = guard.orelse[0]
-    assert ast.unparse(elif_.test) == "PD <= gl < NL"
-
-    def norm(stmts):  # comments are not in the AST; compare statements
-        return [ast.unparse(s) for s in stmts]
-
-    assert norm(loop.body) == norm(late_load.body) == norm(elif_.body)
-    assert "dge_mode=nisa.dge_mode.hwdge" in ast.unparse(loop)
+    assert not _ifs(f, "IDS1") and not _ifs(f, "not IDS1")
+    seq = [ast.unparse(s) for s in f.body]
+    early = next(i for i, s in enumerate(seq) if s.startswith("if not rsp_on:\n    mi = nl.ndarray((T, T, KTOP)"))
+    assert seq[early - 1].startswith("nisa.tensor_scalar(dst=i8f, data=i8f, op0=nl.maximum")
+    assert "e_sb = nl.ndarray((1, NP), dtype=i32, buffer=nl.sbuf)" in seq[early]
+    assert seq[early + 1].startswith("tv = nl.ndarray((T, KTOP)")
+    pre = next(i for i, s in enumerate(seq) if s.startswith("for gl in range(PRE):"))
+    assert seq[pre - 1] == "PRE = min(NR, NL)"
+    assert seq[pre + 1].startswith("gps = nl.ndarray((T, J)")  # ahead of the shared expert's matmuls
+    assert "dge_mode=nisa.dge_mode.hwdge" in seq[pre]  # the hardware-DGE gather, as the loop's
 
 
-@pytest.mark.parametrize(("NL", "PD"), [(1, 1), (2, 1), (12, 1), (12, 3), (2, 3), (24, 3)])
-def test_ids1_issues_every_group_once(NL, PD):
-    late = [it + PD for it in range(-PD, NL + 1) if 0 <= it + PD < NL]
-    ids1 = list(range(min(PD, NL))) + [it + PD for it in range(-PD, NL + 1) if PD <= it + PD < NL]
-    assert late == ids1 == list(range(NL))
+@pytest.mark.parametrize(("NL", "NR"), [(1, 3), (2, 3), (12, 3), (12, 5), (24, 3), (2, 5)])
+def test_every_group_is_loaded_once(NL, NR):
+    PD = NR - 2
+    PRE = min(NR, NL)
+    old = [it + PD for it in range(-PD, NL + 1) if 0 <= it + PD < NL]
+    new = list(range(PRE)) + [it + PD for it in range(NL + 1) if PRE <= it + PD < NL]
+    assert old == new == list(range(NL))
 
 
 def test_xc1_branch_mirrors_the_h_layout_ops():

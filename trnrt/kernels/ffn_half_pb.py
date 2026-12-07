@@ -54,10 +54,9 @@ NORM_NN = True
 SS_XLA = True
 RSQ_POOL = True
 # IDS1 (served): the pairs' expert ids on partition 0 (e_sb) built right after the id clamp, and the ring's prologue
-# loads (groups 0 .. PD - 1, the loop's it < 0 steps, which hold loads only) issued right after them, ahead of the
-# chosen scores' gather (tv), the weights (wv) and the shared expert, which only stage C needs: a 24-row step had
-# ~10-12 us of that vector work between the ids and the first expert load. The same instructions in another order:
-# exact.
+# loads issued right after them, ahead of the chosen scores' gather (tv), the weights (wv) and the shared expert.
+# half_body_pb now does both unconditionally (the served body's change: the ids path first, the first NR groups' loads
+# ahead of the shared expert), so the kernel no longer reads this constant; ffn_half.run still reads it.
 IDS1 = True
 # XC1 (served; needs SS_XLA): the norm (x r), the weight product and the row isolation run on the k-major xk the sum of
 # squares' expansion already made (all elementwise, so layout-free; r is per row), with post_norm loaded k-major, and xc
@@ -316,13 +315,14 @@ if nki is not None:
                 x16 = nl.ndarray((T, H), dtype=nl.uint16, buffer=nl.sbuf)
                 shell.finite_or_zero(xt.view(nl.uint16), x16, xz)
                 xs = x16.view(bf16)
-        r_sb = nl.ndarray((P, C, ER), dtype=bf16, buffer=nl.sbuf)
         if rsp_on:
+            r_sb = nl.ndarray((P, C, ER), dtype=bf16, buffer=nl.sbuf)
             shell.dma_static(dst=r_sb,
                              src=bb.ap(pattern=[[C * Eh, P], [Eh, C], [1, Eh]], offset=o_rt + pid * P * C * Eh))
-        else:
+        else:  # one contiguous block per program's slice of the experts and partition (9 KB descriptors, not 288 B ones)
+            r_sb = nl.ndarray((P, npg, C, Eh), dtype=bf16, buffer=nl.sbuf)
             for q in range(npg):
-                shell.dma_static(dst=r_sb[:, :, q * Eh:(q + 1) * Eh],
+                shell.dma_static(dst=r_sb[:, q, :, :],
                                  src=bb.ap(pattern=[[C * Eh, P], [Eh, C], [1, Eh]], offset=o_rt + q * P * C * Eh))
         g_sb = nl.ndarray((P, C, J), dtype=bf16, buffer=nl.sbuf)
         shell.dma_static(dst=g_sb, src=bb.ap(pattern=[[C * J, P], [J, C], [1, J]], offset=o_gup))
@@ -360,13 +360,23 @@ if nki is not None:
             xc = xc_in
 
         # --- the router: logits [T, ER], sigmoid, + bias, top 8 (RSPLIT: of this program's ER, then merged), weights
-        pl = nl.ndarray((T, ER), dtype=f32, buffer=nl.psum)
-        for c in range(C):
-            nisa.nc_matmul(dst=pl, stationary=xc[:, c, :], moving=r_sb[:, c, :], accumulate=(c > 0))
+        if rsp_on:
+            pl = nl.ndarray((T, ER), dtype=f32, buffer=nl.psum)
+            for c in range(C):
+                nisa.nc_matmul(dst=pl, stationary=xc[:, c, :], moving=r_sb[:, c, :], accumulate=(c > 0))
+        else:  # one PSUM tile per expert half; each expert column's sum over c runs in the same order as with one wide matmul per c
+            pl_r = (nl.ndarray((T, Eh), dtype=f32, buffer=nl.psum), nl.ndarray((T, Eh), dtype=f32, buffer=nl.psum))[:npg]
+            for q in range(npg):
+                for c in range(C):
+                    nisa.nc_matmul(dst=pl_r[q], stationary=xc[:, c, :], moving=r_sb[:, q, c, :], accumulate=(c > 0))
         _piece(cp, comb_out, hc, iters, eps, skf, 0, step)  # H0
         ex = nl.ndarray((T, ER), dtype=f32, buffer=nl.sbuf)
         sc = nl.ndarray((T, ER), dtype=f32, buffer=nl.sbuf)
-        shell.sigmoid_exp(dst=sc, src=pl, e=ex)
+        if rsp_on:
+            shell.sigmoid_exp(dst=sc, src=pl, e=ex)
+        else:  # elementwise: per expert half, the same values
+            for q in range(npg):
+                shell.sigmoid_exp(dst=sc[:, q * Eh:(q + 1) * Eh], src=pl_r[q], e=ex[:, q * Eh:(q + 1) * Eh])
         ch = nl.ndarray((T, ER), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=ch, data1=sc, data2=rb, op=nl.add, engine=nisa.vector_engine)
         nisa.tensor_scalar(dst=ch, data=ch, op0=nl.maximum, operand0=-3.0e38, engine=nisa.vector_engine)
@@ -378,7 +388,7 @@ if nki is not None:
         nisa.tensor_copy(dst=i8f, src=i8)
         nisa.tensor_scalar(dst=i8f, data=i8f, op0=nl.maximum, operand0=0.0, op1=nl.minimum, operand1=float(ER - 1),
                            engine=nisa.vector_engine)
-        if IDS1:  # e_sb (the ids only) and the ring's prologue loads before tv / wv / the shared expert
+        if not rsp_on:  # the expert ids' path first: the weight loads wait on it, the weights (tv, wv) do not
             mi = nl.ndarray((T, T, KTOP), dtype=f32, buffer=nl.sbuf)
             nisa.tensor_tensor(dst=mi, data1=i8f.expand_dim(1).broadcast(1, T),
                                data2=eye[0:T].expand_dim(2).broadcast(2, KTOP), op=nl.multiply)
@@ -389,28 +399,13 @@ if nki is not None:
             e_sb = nl.ndarray((1, NP), dtype=i32, buffer=nl.sbuf)
             nisa.memset(dst=e_sb, value=0)
             nisa.tensor_copy(dst=e_sb[:, 0:N], src=pe)
-            bufs = (nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf),
-                    nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf),
-                    nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf),
-                    nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf),
-                    nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf))[:NR]
-            for gl in range(min(PD, NL)):  # the loop's it < 0 steps: loads only
-                bq = bufs[gl % NR]
-                for s in range(Q):
-                    e = e_sb.ap(pattern=[[NP, 1], [1, 1]], offset=(q_lo + gl) * Q + s)
-                    if not GATHER_HW:
-                        nisa.dma_copy(dst=bq[:, s, :], src=wb.select(0, e))
-                    else:
-                        nisa.dma_copy(dst=bq[:, s, :], src=wb.ap(pattern=[[F, P], [1, F]], offset=0, scalar_offset=e,
-                                                                indirect_dim=0), dge_mode=nisa.dge_mode.hwdge)
         tv = nl.ndarray((T, KTOP), dtype=f32, buffer=nl.sbuf)  # the chosen experts' scores: sum_e [e == id] sc[e]
         if not TV_WIDE:
+            # the chosen experts' scores: (ioe == id_j) * sc, summed over e, one fused instruction per pick
             mk = nl.ndarray((T, ER), dtype=f32, buffer=nl.sbuf)
             for j in range(KTOP):
-                nisa.tensor_scalar(dst=mk, data=ioe[0:T, :], op0=nl.equal, operand0=i8f[:, j:j + 1],
-                                   engine=nisa.vector_engine)
-                nisa.tensor_tensor(dst=mk, data1=mk, data2=sc, op=nl.multiply, engine=nisa.vector_engine)
-                nisa.tensor_reduce(dst=tv[:, j:j + 1], op=nl.add, data=mk, axis=1)
+                nisa.scalar_tensor_tensor(dst=mk, data=ioe[0:T, :], op0=nl.equal, operand0=i8f[:, j:j + 1],
+                                          op1=nl.multiply, operand1=sc, reduce_op=nl.add, reduce_res=tv[:, j:j + 1])
         else:  # TV_WIDE: all KTOP slots at once
             mk8 = nl.ndarray((T, KTOP, ER), dtype=f32, buffer=nl.sbuf)
             nisa.tensor_tensor(dst=mk8, data1=ioe[0:T, :].expand_dim(1).broadcast(1, KTOP),
@@ -467,14 +462,10 @@ if nki is not None:
         nisa.tensor_copy(dst=pvb, src=pv)
         # the pairs u = t K + k: ids on partition 0 (e_sb), weights on every partition (wb_), by matmuls that sum
         # M[t', t, k] = value[t', k] [t' == t] over t'
-        if not IDS1:
+        if rsp_on:  # the ids path after the merge of the two programs' candidates
             mi = nl.ndarray((T, T, KTOP), dtype=f32, buffer=nl.sbuf)
             nisa.tensor_tensor(dst=mi, data1=i8f.expand_dim(1).broadcast(1, T),
                                data2=eye[0:T].expand_dim(2).broadcast(2, KTOP), op=nl.multiply)
-        mv = nl.ndarray((T, T, KTOP), dtype=bf16, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=mv, data1=pvb.expand_dim(1).broadcast(1, T),
-                           data2=eyeb[0:T].expand_dim(2).broadcast(2, KTOP), op=nl.multiply)
-        if not IDS1:
             ones_c = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
             nisa.memset(dst=ones_c, value=1.0)
             pe = nl.ndarray((1, N), dtype=f32, buffer=nl.psum)
@@ -482,6 +473,9 @@ if nki is not None:
             e_sb = nl.ndarray((1, NP), dtype=i32, buffer=nl.sbuf)
             nisa.memset(dst=e_sb, value=0)
             nisa.tensor_copy(dst=e_sb[:, 0:N], src=pe)
+        mv = nl.ndarray((T, T, KTOP), dtype=bf16, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=mv, data1=pvb.expand_dim(1).broadcast(1, T),
+                           data2=eyeb[0:T].expand_dim(2).broadcast(2, KTOP), op=nl.multiply)
         ones_b = nl.ndarray((P, P), dtype=bf16, buffer=nl.sbuf)
         nisa.memset(dst=ones_b, value=1.0)
         pwb = nl.ndarray((P, N), dtype=f32, buffer=nl.psum)
@@ -489,6 +483,24 @@ if nki is not None:
         wv = nl.ndarray((P, NP), dtype=f32, buffer=nl.sbuf)
         nisa.memset(dst=wv, value=0.0)
         nisa.tensor_copy(dst=wv[:, 0:N], src=pwb)
+        bufs = (nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf), nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf),
+                nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf), nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf),
+                nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf))[:NR]
+        # the expert loads of the first NR groups (every ring buffer) are issued here, before the shared expert's code and
+        # its store: the loads sit on the SP queue, which runs in program order, and the shared partials' store (it waits
+        # for the shared expert's last copy) would otherwise stand in front of them. The ids are ready (e_sb). Copies
+        # only: the bits are the loop's own (the pipeline loop below issues group gl >= NR at the step it did before)
+        PRE = min(NR, NL)
+        for gl in range(PRE):
+            bq = bufs[gl % NR]
+            for s in range(Q):
+                e = e_sb.ap(pattern=[[NP, 1], [1, 1]], offset=(q_lo + gl) * Q + s)
+                if not GATHER_HW:
+                    nisa.dma_copy(dst=bq[:, s, :], src=wb.select(0, e), dge_mode=nisa.dge_mode.hwdge,
+                                  engine=nisa.engine.sync)
+                else:  # GATHER_HW: expert e's [128, F] rows, e a run-time offset on wb's axis 0
+                    nisa.dma_copy(dst=bq[:, s, :], src=wb.ap(pattern=[[F, P], [1, F]], offset=0, scalar_offset=e,
+                                                            indirect_dim=0), dge_mode=nisa.dge_mode.hwdge)
 
         # --- the shared expert: this program's Is / npg intermediate rows (hybrid._swiglu, bf16 where torch rounds)
         gps = nl.ndarray((T, J), dtype=f32, buffer=nl.psum)
@@ -539,10 +551,6 @@ if nki is not None:
         nisa.tensor_scalar(dst=mh[:, 1:2], data=ip, op0=nl.greater_equal, operand0=64.0)
         acc = nl.ndarray((P, T, C), dtype=f32, buffer=nl.sbuf)  # [p, t, g]: g = 2 c' + half
         nisa.memset(dst=acc, value=0.0)
-        if not IDS1:
-            bufs = (nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf), nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf),
-                    nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf), nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf),
-                    nl.ndarray((P, Q, F), dtype=nl.uint8, buffer=nl.sbuf))[:NR]
         sg_r = (nl.ndarray((P, Q, C), dtype=f32, buffer=nl.sbuf), nl.ndarray((P, Q, C), dtype=f32, buffer=nl.sbuf),
                 nl.ndarray((P, Q, C), dtype=f32, buffer=nl.sbuf))
         sd_r = (nl.ndarray((P, Q, C), dtype=f32, buffer=nl.sbuf), nl.ndarray((P, Q, C), dtype=f32, buffer=nl.sbuf),
@@ -568,79 +576,73 @@ if nki is not None:
         pd_r = (nl.ndarray((P, Q, C2, 2), dtype=f32, buffer=nl.psum), nl.ndarray((P, Q, C2, 2), dtype=f32, buffer=nl.psum),
                 nl.ndarray((P, Q, C2, 2), dtype=f32, buffer=nl.psum))
         # step i: the loads of group i + PD, stage A of group i, stages B and C of group i - 1 (the pairs kernel's)
-        for it in range(-PD, NL + 1):
-            gl = it + PD
-            if not IDS1:
-                if 0 <= gl < NL:
+        # nl.no_reorder: neuronx-cc 2.29's scheduler reorders this pipeline's engine queues (2.27 kept program order); measured faster
+        # at every T once the expert loads are on the SP queue and issued ahead of the shared expert (the same as moe_half.py)
+        with nl.no_reorder():
+            for it in range(0, NL + 1):
+                gl = it + PD
+                if PRE <= gl < NL:
                     bq = bufs[gl % NR]
                     for s in range(Q):
                         e = e_sb.ap(pattern=[[NP, 1], [1, 1]], offset=(q_lo + gl) * Q + s)
                         if not GATHER_HW:
-                            nisa.dma_copy(dst=bq[:, s, :], src=wb.select(0, e))
+                            nisa.dma_copy(dst=bq[:, s, :], src=wb.select(0, e), dge_mode=nisa.dge_mode.hwdge,
+                                          engine=nisa.engine.sync)
                         else:  # GATHER_HW: expert e's [128, F] rows, e a run-time offset on wb's axis 0
                             nisa.dma_copy(dst=bq[:, s, :], src=wb.ap(pattern=[[F, P], [1, F]], offset=0, scalar_offset=e,
                                                                     indirect_dim=0), dge_mode=nisa.dge_mode.hwdge)
-            elif PD <= gl < NL:  # IDS1: groups 0 .. PD - 1 were loaded ahead of tv
-                bq = bufs[gl % NR]
-                for s in range(Q):
-                    e = e_sb.ap(pattern=[[NP, 1], [1, 1]], offset=(q_lo + gl) * Q + s)
-                    if not GATHER_HW:
-                        nisa.dma_copy(dst=bq[:, s, :], src=wb.select(0, e))
-                    else:
-                        nisa.dma_copy(dst=bq[:, s, :], src=wb.ap(pattern=[[F, P], [1, F]], offset=0, scalar_offset=e,
-                                                                indirect_dim=0), dge_mode=nisa.dge_mode.hwdge)
-            if 0 <= it < NL:  # stage A: gate_up, scales
-                gq = it
-                bq = bufs[gq % NR]
-                pg = pg_r[gq % 3]
-                for s in range(Q):
-                    t = min(T - 1, ((q_lo + gq) * Q + s) // K)
-                    wg = bq[:, s, 0:H].view(nl.float8_e4m3)
-                    for c in range(C):
-                        nisa.nc_matmul(dst=pg[:, s, c:c + 1], stationary=wg[:, c * P:(c + 1) * P],
-                                       moving=xc[:, c, t:t + 1], accumulate=False)
-                nisa.activation(dst=sg_r[gq % 3], op=nl.copy, data=bq[:, :, o_sg:o_sd].view(sdt))
-                nisa.activation(dst=sd_r[gq % 3], op=nl.copy, data=bq[:, :, o_sd:F].view(sdt))
-                q = q_r[gq % 3]
-                nisa.tensor_tensor(dst=q, data1=pg, data2=sg_r[gq % 3], op=nl.multiply)
-                g = g_r[gq % 3]
-                nisa.tensor_reduce(dst=g, op=nl.add, data=q, axis=2)
-                nisa.tensor_tensor(dst=mm_r[gq % 3], data1=g.expand_dim(2).broadcast(2, 2),
-                                   data2=mh.expand_dim(1).broadcast(1, Q), op=nl.multiply)
-            if 1 <= it <= NL:  # stages B and C of group it - 1
-                gq = it - 1
-                pf = pf_r[gq % 3]
-                nisa.nc_matmul(dst=pf.flatten_dims(1, 2), stationary=fd, moving=mm_r[gq % 3].flatten_dims(1, 2),
-                               accumulate=False)
-                sl = sl_r[gq % 3]
-                au = au_r[gq % 3]
-                gc = nl.ndarray((P, Q), dtype=f32, buffer=nl.sbuf)  # the clamped SwiGLU (ACTS silu_clamp)
-                nisa.tensor_scalar(dst=gc, data=pf[:, :, 0], op0=nl.minimum, operand0=limit)
-                uc = nl.ndarray((P, Q), dtype=f32, buffer=nl.sbuf)
-                nisa.tensor_scalar(dst=uc, data=pf[:, :, 1], op0=nl.maximum, operand0=-limit, op1=nl.minimum,
-                                   operand1=limit)
-                nisa.activation(dst=sl, op=nl.silu, data=gc)
-                nisa.tensor_tensor(dst=au, data1=sl, data2=uc, op=nl.multiply)
-                nisa.tensor_tensor(dst=a2_r[gq % 3], data1=au.expand_dim(2).broadcast(2, 2),
-                                   data2=mh.expand_dim(1).broadcast(1, Q), op=nl.multiply)
-                bq = bufs[gq % NR]
-                pd = pd_r[gq % 3]
-                for s in range(Q):
-                    wd = bq[:, s, o_dw:o_sg].view(nl.float8_e4m3)
-                    for c in range(C2):
-                        nisa.nc_matmul(dst=pd[:, s, c, :], stationary=wd[:, c * P:(c + 1) * P],
-                                       moving=a2_r[gq % 3][:, s, :], accumulate=False)
-                if it <= n_hk:  # L1 .. Ln: both programs have these groups (n_hk <= either program's NL)
-                    _piece(cp, comb_out, hc, iters, eps, skf, 2 + it, step)
-                y = y_r[gq % 3]
-                nisa.tensor_tensor(dst=y.flatten_dims(2, 3), data1=pd.flatten_dims(2, 3), data2=sd_r[gq % 3],
-                                   op=nl.multiply)
-                for s in range(Q):
-                    u = (q_lo + gq) * Q + s
-                    if u < N:
-                        t = u // K
-                        nisa.scalar_tensor_tensor(dst=acc[:, t, :], data=y[:, s].flatten_dims(1, 2), op0=nl.multiply,
-                                                  operand0=wv[:, u:u + 1], op1=nl.add, operand1=acc[:, t, :])
+                if 0 <= it < NL:  # stage A: gate_up, scales
+                    gq = it
+                    bq = bufs[gq % NR]
+                    pg = pg_r[gq % 3]
+                    for s in range(Q):
+                        t = min(T - 1, ((q_lo + gq) * Q + s) // K)
+                        wg = bq[:, s, 0:H].view(nl.float8_e4m3)
+                        for c in range(C):
+                            nisa.nc_matmul(dst=pg[:, s, c:c + 1], stationary=wg[:, c * P:(c + 1) * P],
+                                           moving=xc[:, c, t:t + 1], accumulate=False)
+                    nisa.activation(dst=sg_r[gq % 3], op=nl.copy, data=bq[:, :, o_sg:o_sd].view(sdt))
+                    nisa.activation(dst=sd_r[gq % 3], op=nl.copy, data=bq[:, :, o_sd:F].view(sdt))
+                    q = q_r[gq % 3]
+                    nisa.tensor_tensor(dst=q, data1=pg, data2=sg_r[gq % 3], op=nl.multiply)
+                    g = g_r[gq % 3]
+                    nisa.tensor_reduce(dst=g, op=nl.add, data=q, axis=2)
+                    nisa.tensor_tensor(dst=mm_r[gq % 3], data1=g.expand_dim(2).broadcast(2, 2),
+                                       data2=mh.expand_dim(1).broadcast(1, Q), op=nl.multiply)
+                if 1 <= it <= NL:  # stages B and C of group it - 1
+                    gq = it - 1
+                    pf = pf_r[gq % 3]
+                    nisa.nc_matmul(dst=pf.flatten_dims(1, 2), stationary=fd, moving=mm_r[gq % 3].flatten_dims(1, 2),
+                                   accumulate=False)
+                    sl = sl_r[gq % 3]
+                    au = au_r[gq % 3]
+                    gc = nl.ndarray((P, Q), dtype=f32, buffer=nl.sbuf)  # the clamped SwiGLU (ACTS silu_clamp)
+                    nisa.tensor_scalar(dst=gc, data=pf[:, :, 0], op0=nl.minimum, operand0=limit)
+                    uc = nl.ndarray((P, Q), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_scalar(dst=uc, data=pf[:, :, 1], op0=nl.maximum, operand0=-limit, op1=nl.minimum,
+                                       operand1=limit)
+                    nisa.activation(dst=sl, op=nl.silu, data=gc)
+                    nisa.tensor_tensor(dst=au, data1=sl, data2=uc, op=nl.multiply)
+                    nisa.tensor_tensor(dst=a2_r[gq % 3], data1=au.expand_dim(2).broadcast(2, 2),
+                                       data2=mh.expand_dim(1).broadcast(1, Q), op=nl.multiply)
+                    bq = bufs[gq % NR]
+                    pd = pd_r[gq % 3]
+                    for s in range(Q):
+                        wd = bq[:, s, o_dw:o_sg].view(nl.float8_e4m3)
+                        for c in range(C2):
+                            nisa.nc_matmul(dst=pd[:, s, c, :], stationary=wd[:, c * P:(c + 1) * P],
+                                           moving=a2_r[gq % 3][:, s, :], accumulate=False)
+                    if it <= n_hk:  # L1 .. Ln: both programs have these groups (n_hk <= either program's NL)
+                        _piece(cp, comb_out, hc, iters, eps, skf, 2 + it, step)
+                    y = y_r[gq % 3]
+                    nisa.tensor_tensor(dst=y.flatten_dims(2, 3), data1=pd.flatten_dims(2, 3), data2=sd_r[gq % 3],
+                                       op=nl.multiply)
+                    for s in range(Q):
+                        u = (q_lo + gq) * Q + s
+                        if u < N:
+                            t = u // K
+                            nisa.scalar_tensor_tensor(dst=acc[:, t, :], data=y[:, s].flatten_dims(1, 2), op0=nl.multiply,
+                                                      operand0=wv[:, u:u + 1], op1=nl.add, operand1=acc[:, t, :])
         shell.dma_static(dst=rp.ap(pattern=[[T * C, P], [C, T], [1, C]], offset=pid * P * T * C), src=acc)
         if npg > 1:  # both programs' partials written before either ends
             nisa.core_barrier(data=rp, cores=(0, 1))
