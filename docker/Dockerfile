@@ -75,16 +75,18 @@ RUN apt-get update \
       libssl3t64 libffi8 zlib1g libbz2-1.0 liblzma5 libsqlite3-0 libreadline8t64 libncursesw6 libuuid1 libexpat1 libgdbm6t64 \
  && rm -rf /var/lib/apt/lists/*
 
-# The Neuron runtime and collectives (libnrt, libnccom) from AWS's apt repository for Ubuntu 24.04 (noble), by full version.
-# They land in /opt/aws/neuron/lib.
+# The Neuron runtime, collectives (libnrt, libnccom) and tools (neuron-ls, which trnrt's engine start checks run) from AWS's apt
+# repository for Ubuntu 24.04 (noble), by full version. The libraries land in /opt/aws/neuron/lib, the tools in /opt/aws/neuron/bin.
 ARG NEURON_RUNTIME_VERSION=2.36.8.0-bc66b3e06
 ARG NEURON_COLLECTIVES_VERSION=2.36.0.0-b015ace79
+ARG NEURON_TOOLS_VERSION=2.34.29.0-c71b80fa5
 RUN mkdir -p /etc/apt/keyrings \
  && curl -fsSL https://apt.repos.neuron.amazonaws.com/GPG-PUB-KEY-AMAZON-AWS-NEURON.PUB | gpg --dearmor > /etc/apt/keyrings/neuron.gpg \
  && echo "deb [signed-by=/etc/apt/keyrings/neuron.gpg] https://apt.repos.neuron.amazonaws.com noble main" > /etc/apt/sources.list.d/neuron.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
       "aws-neuronx-runtime-lib=${NEURON_RUNTIME_VERSION}" "aws-neuronx-collectives=${NEURON_COLLECTIVES_VERSION}" \
+      "aws-neuronx-tools=${NEURON_TOOLS_VERSION}" \
  && rm -rf /var/lib/apt/lists/*
 
 # The EFA software, the step AWS's SDK 2.34 vLLM image runs (aws-neuron/deep-learning-containers,

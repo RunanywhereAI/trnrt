@@ -198,6 +198,7 @@ def test_the_dockerfile_pins_the_runtime_debs_to_the_versions_check_image_requir
     collectives = re.search(r"ARG NEURON_COLLECTIVES_VERSION=(\S+)", df)
     assert runtime and ci.version_is(runtime.group(1), ci.WANT_DEB["aws-neuronx-runtime-lib"]), runtime
     assert collectives and ci.version_is(collectives.group(1), ci.WANT_DEB["aws-neuronx-collectives"]), collectives
-    assert "aws-neuronx-tools" not in df
+    assert re.search(r"ARG NEURON_TOOLS_VERSION=2\.34\.29\.0-c71b80fa5\b", df), "neuron-ls comes from aws-neuronx-tools"
+    assert '"aws-neuronx-tools=${NEURON_TOOLS_VERSION}"' in df
     ubuntu = re.search(r"ARG UBUNTU_DIGEST=sha256:[0-9a-f]{64}\b", df)
     assert ubuntu, "the base is pinned by digest"
