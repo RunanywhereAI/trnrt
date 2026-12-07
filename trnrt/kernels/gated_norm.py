@@ -62,55 +62,61 @@ if nki is not None:
         nisa.dma_copy(dst=W, src=w.ap(pattern=[[0, P], [1, Dv]], offset=0))
         E = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
         nisa.memset(dst=E, value=eps)
-        for j in range(T // P // npg):
-            r0 = (j * npg + pid) * P  # this program's tile (whole tiles only: takes2)
-            ot = nl.ndarray((P, F), dtype=f32, buffer=nl.sbuf)
-            nisa.dma_copy(dst=ot, src=o.ap(pattern=[[F, P], [1, F]], offset=r0 * F))
-            zt = nl.ndarray((P, F), dtype=bf16, buffer=nl.sbuf)
-            nisa.dma_copy(dst=zt, src=z.ap(pattern=[[F, P], [1, F]], offset=r0 * F))
-            if fix == 4:  # fp32 o as the served device path reads it (no bf16 copy)
-                ob = ot
-            else:
-                ob = nl.ndarray((P, F), dtype=bf16, buffer=nl.sbuf)
-                nisa.tensor_copy(dst=ob, src=ot, engine=nisa.vector_engine)  # bf16(o), rounded once
-            sg = nl.ndarray((P, F), dtype=f32, buffer=nl.sbuf)
-            if fix == 2:  # 1 / (1 + exp(-z)): exp on the scalar engine, + 1 and the reciprocal on the vector engine
-                ez = nl.ndarray((P, F), dtype=f32, buffer=nl.sbuf)
-                nisa.activation(dst=ez, op=nl.exp, data=zt, scale=-1.0)
-                nisa.tensor_scalar(dst=ez, data=ez, op0=nl.add, operand0=1.0, engine=nisa.vector_engine)
-                nisa.reciprocal(dst=sg, data=ez)
-            elif fix == 3:  # the scalar engine's sigmoid on fp32 z
-                zf = nl.ndarray((P, F), dtype=f32, buffer=nl.sbuf)
-                nisa.tensor_copy(dst=zf, src=zt, engine=nisa.vector_engine)
-                nisa.activation(dst=sg, op=nl.sigmoid, data=zf)
-            else:
-                nisa.activation(dst=sg, op=nl.sigmoid, data=zt)
-            y = nl.ndarray((P, F), dtype=f32, buffer=nl.sbuf)
-            for h in range(Hv):
-                sq = nl.ndarray((P, Dv), dtype=f32, buffer=nl.sbuf)
-                ss = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
-                nisa.activation_reduce(dst=sq, op=nl.square, data=ob[:, h * Dv:(h + 1) * Dv], reduce_op=nl.add,
-                                       reduce_res=ss)
-                r = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
-                if fix == 0:
-                    nisa.activation(dst=r, op=nl.rsqrt, data=ss, scale=1.0 / Dv, bias=E)
-                else:  # a = ss / Dv + eps on the vector engine, the scalar engine's rsqrt, one vector Newton step
-                    a = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
-                    nisa.tensor_scalar(dst=a, data=ss, op0=nl.multiply, operand0=1.0 / Dv, op1=nl.add, operand1=eps,
-                                       engine=nisa.vector_engine)
-                    rq = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)  # (not r0: the tile's row offset)
-                    nisa.activation(dst=rq, op=nl.rsqrt, data=a)
-                    nt = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
-                    nisa.tensor_tensor(dst=nt, data1=rq, data2=rq, op=nl.multiply, engine=nisa.vector_engine)
-                    nisa.tensor_tensor(dst=nt, data1=nt, data2=a, op=nl.multiply, engine=nisa.vector_engine)
-                    nisa.tensor_scalar(dst=nt, data=nt, op0=nl.multiply, operand0=-0.5, op1=nl.add, operand1=1.5,
-                                       engine=nisa.vector_engine)
-                    nisa.tensor_tensor(dst=r, data1=rq, data2=nt, op=nl.multiply, engine=nisa.vector_engine)
-                nisa.scalar_tensor_tensor(dst=y[:, h * Dv:(h + 1) * Dv], data=ob[:, h * Dv:(h + 1) * Dv],
-                                          op0=nl.multiply, operand0=r, op1=nl.multiply, operand1=W)
-            res = nl.ndarray((P, F), dtype=bf16, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=res, data1=y, data2=sg, op=nl.multiply, engine=nisa.vector_engine)
-            nisa.dma_copy(dst=out.ap(pattern=[[F, P], [1, F]], offset=r0 * F), src=res)
+        NJ = T // P // npg
+        for jg in range(0, NJ, 4):
+            st = []
+            for j in range(jg, min(jg + 4, NJ)):
+                r0 = (j * npg + pid) * P  # this program's tile (whole tiles only: takes2)
+                ot = nl.ndarray((P, F), dtype=f32, buffer=nl.sbuf)
+                nisa.dma_copy(dst=ot, src=o.ap(pattern=[[F, P], [1, F]], offset=r0 * F))
+                zt = nl.ndarray((P, F), dtype=bf16, buffer=nl.sbuf)
+                nisa.dma_copy(dst=zt, src=z.ap(pattern=[[F, P], [1, F]], offset=r0 * F))
+                if fix == 4:  # fp32 o as the served device path reads it (no bf16 copy)
+                    ob = ot
+                else:
+                    ob = nl.ndarray((P, F), dtype=bf16, buffer=nl.sbuf)
+                    nisa.tensor_copy(dst=ob, src=ot, engine=nisa.vector_engine)  # bf16(o), rounded once
+                sg = nl.ndarray((P, F), dtype=f32, buffer=nl.sbuf)
+                if fix == 2:  # 1 / (1 + exp(-z)): exp on the scalar engine, + 1 and the reciprocal on the vector engine
+                    ez = nl.ndarray((P, F), dtype=f32, buffer=nl.sbuf)
+                    nisa.activation(dst=ez, op=nl.exp, data=zt, scale=-1.0)
+                    nisa.tensor_scalar(dst=ez, data=ez, op0=nl.add, operand0=1.0, engine=nisa.vector_engine)
+                    nisa.reciprocal(dst=sg, data=ez)
+                elif fix == 3:  # the scalar engine's sigmoid on fp32 z
+                    zf = nl.ndarray((P, F), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_copy(dst=zf, src=zt, engine=nisa.vector_engine)
+                    nisa.activation(dst=sg, op=nl.sigmoid, data=zf)
+                else:
+                    nisa.activation(dst=sg, op=nl.sigmoid, data=zt)
+                st.append((r0, ot, zt, ob, sg))
+            for ent in st:
+                r0, ob, sg = ent[0], ent[3], ent[4]
+                y = nl.ndarray((P, F), dtype=f32, buffer=nl.sbuf)
+                for h in range(Hv):
+                    sq = nl.ndarray((P, Dv), dtype=f32, buffer=nl.sbuf)
+                    ss = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+                    nisa.activation_reduce(dst=sq, op=nl.square, data=ob[:, h * Dv:(h + 1) * Dv], reduce_op=nl.add,
+                                           reduce_res=ss)
+                    r = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+                    if fix == 0:
+                        nisa.activation(dst=r, op=nl.rsqrt, data=ss, scale=1.0 / Dv, bias=E)
+                    else:  # a = ss / Dv + eps on the vector engine, the scalar engine's rsqrt, one vector Newton step
+                        a = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+                        nisa.tensor_scalar(dst=a, data=ss, op0=nl.multiply, operand0=1.0 / Dv, op1=nl.add, operand1=eps,
+                                           engine=nisa.vector_engine)
+                        rq = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)  # (not r0: the tile's row offset)
+                        nisa.activation(dst=rq, op=nl.rsqrt, data=a)
+                        nt = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+                        nisa.tensor_tensor(dst=nt, data1=rq, data2=rq, op=nl.multiply, engine=nisa.vector_engine)
+                        nisa.tensor_tensor(dst=nt, data1=nt, data2=a, op=nl.multiply, engine=nisa.vector_engine)
+                        nisa.tensor_scalar(dst=nt, data=nt, op0=nl.multiply, operand0=-0.5, op1=nl.add, operand1=1.5,
+                                           engine=nisa.vector_engine)
+                        nisa.tensor_tensor(dst=r, data1=rq, data2=nt, op=nl.multiply, engine=nisa.vector_engine)
+                    nisa.scalar_tensor_tensor(dst=y[:, h * Dv:(h + 1) * Dv], data=ob[:, h * Dv:(h + 1) * Dv],
+                                              op0=nl.multiply, operand0=r, op1=nl.multiply, operand1=W)
+                res = nl.ndarray((P, F), dtype=bf16, buffer=nl.sbuf)
+                nisa.tensor_tensor(dst=res, data1=y, data2=sg, op=nl.multiply, engine=nisa.vector_engine)
+                nisa.dma_copy(dst=out.ap(pattern=[[F, P], [1, F]], offset=r0 * F), src=res)
         return out
 else:
     gated_norm2_kernel = None
