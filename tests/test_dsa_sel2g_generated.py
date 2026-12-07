@@ -81,8 +81,8 @@ def test_sel2g_dispatch_reads_the_table_in_either_form(monkeypatch):
 
 def test_the_copy_keeps_sel2s_score_pipeline_unwrapped():
     """dsa_shell's sel2 runs its indexer-score pipeline under nl.no_reorder (neuronx-cc 2.29's scheduler moves its engine
-    work); dsa_sel2g, and dsa_sel2gc generated from it, keep it as it was, so the 3,072-page bucket's graph keys do not
-    move. The generator removes the wrapper and refuses a source that does not carry exactly one."""
+    work); dsa_sel2g, and dsa_sel2gc generated from it, keep it as it was, so those files' own source is unchanged. The
+    generator removes the wrapper and refuses a source that does not carry exactly one."""
     m = _tool("make_sel2g")
     with open(m.SRC) as f:
         src = f.read()

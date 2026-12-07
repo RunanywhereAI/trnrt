@@ -52,6 +52,22 @@ def _code(text: str) -> list[str]:
     return out
 
 
+def _unwrap_no_reorder(lines: list[str]) -> list[str]:
+    """dsa_shell's sel2 runs its indexer-score pipeline under `with nl.no_reorder():` (neuronx-cc 2.29's scheduler moves its
+    engine work); the copies here keep it as it was. The block is read as the statements inside it, dedented: the wrapper
+    changes the order the scheduler may use, not one instruction."""
+    out, pad = [], None
+    for ln in lines:
+        ind = len(ln) - len(ln.lstrip())
+        if pad is not None and ind <= pad:
+            pad = None
+        if ln.strip() == "with nl.no_reorder():":
+            pad = ind
+            continue
+        out.append(ln[4:] if pad is not None else ln)
+    return out
+
+
 def _span(path, sig: str, first: str, last: str) -> str:
     src = pathlib.Path(path).read_text() if not isinstance(path, str) or "\n" not in path else path
     a = src.index(sig)
@@ -72,9 +88,10 @@ def _fn(src: str, name: str) -> ast.FunctionDef:
 def test_sel2_helper_is_the_served_body():
     """dsa_sa._sel2 is dsa_shell's sel2 kernel body to and with its return, statement for statement."""
     first, last = "        Dk, BH = qT.shape\n", "        return out\n"
-    served = _code(_span(dsh.__file__, "    def dsa_shell_sel2_kernel(", first, last))
+    served = _unwrap_no_reorder(_code(_span(dsh.__file__, "    def dsa_shell_sel2_kernel(", first, last)))
     fused = _code(_span(SA.__file__, "    def _sel2(", first, last))
     assert len(served) > 80 and fused == served
+    assert "nl.no_reorder" not in pathlib.Path(SA.__file__).read_text()  # the copy keeps the pipeline unwrapped
 
 
 def test_attend_helper_is_the_served_body():
@@ -92,8 +109,8 @@ def test_section_pins_catch_a_planted_change():
     body = _span(src, "    def _sel2(", first, last)
     lines = _code(body)
     drift = src.replace(body, body.replace(lines[5].strip(), lines[5].strip() + " + 0", 1), 1)
-    assert _code(_span(drift, "    def _sel2(", first, last)) != _code(
-        _span(dsh.__file__, "    def dsa_shell_sel2_kernel(", first, last)
+    assert _code(_span(drift, "    def _sel2(", first, last)) != _unwrap_no_reorder(
+        _code(_span(dsh.__file__, "    def dsa_shell_sel2_kernel(", first, last))
     )
 
 

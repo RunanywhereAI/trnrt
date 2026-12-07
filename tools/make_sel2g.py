@@ -30,9 +30,9 @@ def _once(s: str, a: str, b: str) -> str:
 
 def _unwrap_no_reorder(body: str) -> str:
     """dsa_shell's sel2 runs its indexer-score pipeline under `with nl.no_reorder():` (neuronx-cc 2.29's scheduler moves that
-    pipeline's engine work). The generalised copy keeps the pipeline unwrapped, as it was when it was generated: its REV, and
-    with it every 3,072-page decode bucket's graph key, stays where it is. The comment above the `with` goes, and the block
-    under it moves back four columns."""
+    pipeline's engine work). The generalised copy keeps the pipeline unwrapped, as it was when it was generated: the file's own
+    source is unchanged. (Its revision, and dsa_sel2gc's, still fold dsa_shell's REV2, which moves with the wrapper.) The
+    comment above the `with` goes, and the block under it moves back four columns."""
     lines = body.split("\n")
     at = [k for k, ln in enumerate(lines) if ln.strip() == "with nl.no_reorder():"]
     if len(at) != 1:
