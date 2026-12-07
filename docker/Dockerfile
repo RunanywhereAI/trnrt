@@ -66,10 +66,12 @@ LABEL org.opencontainers.image.title="TrnRT" \
 
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 PYTHONUNBUFFERED=1
 
-# The libraries CPython's shared build links, plus what the Neuron apt repository and the EFA installer need.
+# The libraries CPython's shared build links, plus what the Neuron apt repository and the EFA installer need; libarchive13t64,
+# which neuronx-cc's backend loads (its compiles fail without it); and git, which the tests in the image
+# (docker run --entrypoint python trnrt -m pytest) run against the mounted checkout.
 # hadolint ignore=DL3008
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl gnupg gcc libc6-dev \
+ && apt-get install -y --no-install-recommends ca-certificates curl gnupg gcc libc6-dev libarchive13t64 git \
       libssl3t64 libffi8 zlib1g libbz2-1.0 liblzma5 libsqlite3-0 libreadline8t64 libncursesw6 libuuid1 libexpat1 libgdbm6t64 \
  && rm -rf /var/lib/apt/lists/*
 
