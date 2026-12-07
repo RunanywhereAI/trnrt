@@ -14,9 +14,10 @@ What is checked is what trnrt/ imports (grep for libtorch_neuronx_lite and nki u
     trnrt/kernels/*.py use;
   - nki (nki.isa, nki.language, nki.isa.constants.oob_mode): every kernel in trnrt/kernels/;
   - neuronx-cc: the compiler LNL and the compile farm (trnrt/compile/farm.py) run as a CLI;
-  - the versions: neuronx-cc and LNL of the Neuron SDK README.md states (2.32: neuronx-cc 2.27, LNL 2.11), since a
-    compile cache built by another compiler is not this one's; and a transformers with the glm5_next architecture
-    (5.17 and later): the engine tests build their tiny GLM-5.3-Flash with it, and skip without it;
+  - the versions: the Neuron SDK README.md states (2.34: neuronx-cc 2.29.16866.0, nki 0.8.0, LNL 2.11.0.1.0.4452 with
+    torch 2.11, and the runtime and collectives packages 2.36.8 and 2.36.0, read with dpkg-query), since a compile cache
+    built by another compiler is not this one's; and a transformers with the glm5_next architecture (5.17 and later): the
+    engine tests build their tiny GLM-5.3-Flash with it, and skip without it;
   - every trnrt module imports.
 """
 
@@ -33,9 +34,17 @@ import sys
 from typing import Any
 
 FAILED: list[str] = []
-# distribution -> the version prefix it must have (README.md and docs/DEPLOY.md "What you need": Neuron SDK 2.32, neuronx-cc 2.27; SDK
-# 2.32 ships libtorch-neuronx-lite 2.11)
-WANT_VERSION = {"neuronx-cc": "2.27.", "libtorch-neuronx-lite": "2.11."}
+# distribution -> the version it must have, up to the build suffix after "+" (README.md and docs/DEPLOY.md "What you need":
+# Neuron SDK 2.34). A compile cache built by another compiler is not this one's, and
+# libtorch-neuronx-lite 2.11 is the torch 2.11 build of the SDK's Lite.
+WANT_VERSION = {
+    "neuronx-cc": "2.29.16866.0",
+    "nki": "0.8.0",
+    "libtorch-neuronx-lite": "2.11.0.1.0.4452",
+    "torch": "2.11.0",
+}
+# Debian package (the Neuron apt repository's) -> the version it must have, up to the build suffix after "-"
+WANT_DEB = {"aws-neuronx-runtime-lib": "2.36.8", "aws-neuronx-collectives": "2.36.0"}
 
 
 def check(name: str, fn):
@@ -58,12 +67,38 @@ def attr(module: str, *names: str):
     return
 
 
+def version_is(have: str, want: str) -> bool:
+    """`have` is `want` or `want` followed by a suffix at a version boundary ("+" build tag, "-" package revision, ".")."""
+    return have == want or (have.startswith(want) and have[len(want)] in "+-.")
+
+
 def dist_version(dist: str, version=importlib.metadata.version) -> str:
-    """The installed version of `dist`; RuntimeError if WANT_VERSION gives it a prefix that it lacks."""
+    """The installed version of `dist`; RuntimeError if WANT_VERSION names a version that it lacks."""
     v = version(dist)
     want = WANT_VERSION.get(dist)
-    if want is not None and not v.startswith(want):
-        raise RuntimeError(f"{dist} {v}, want {want}*")
+    if want is not None and not version_is(v, want):
+        raise RuntimeError(f"{dist} {v}, want {want}")
+    return v
+
+
+def deb_version(package: str, run=subprocess.run) -> str:
+    """The installed version of the Debian package `package` (dpkg-query); RuntimeError if it is not installed or is not
+    the version WANT_DEB names. The Neuron runtime and collectives are packages, not Python distributions."""
+    r = run(
+        ["dpkg-query", "-W", "-f", "${db:Status-Abbrev}\t${Version}", package],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    status, _, v = r.stdout.partition("\t")
+    if r.returncode != 0 or not status.startswith("ii") or not v.strip():
+        raise RuntimeError(
+            f"{package} is not installed (dpkg-query status {r.returncode}: {(r.stderr or '').strip()[:200]})"
+        )
+    v = v.strip()
+    want = WANT_DEB.get(package)
+    if want is not None and not version_is(v, want):
+        raise RuntimeError(f"{package} {v}, want {want}")
     return v
 
 
@@ -197,6 +232,8 @@ def main() -> int:
         "numpy",
     ):
         check(f"dist {dist}", lambda d=dist: dist_version(d))
+    for package in WANT_DEB:
+        check(f"deb {package}", lambda p=package: deb_version(p))
     check("transformers glm5_next", glm5_next)
     check("nki", lambda: attr("nki", "jit", "simulate"))
     check("nki.isa", lambda: attr("nki.isa", "nc_matmul", "dma_copy", "activation", "memset"))
