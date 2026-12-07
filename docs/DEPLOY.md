@@ -8,9 +8,9 @@ Build the image, build the compile cache on any x86_64 host, then serve on a `tr
 |---|---|
 | Serving host | one trn2.48xlarge: 16 Trainium2 chips with 96 GiB of HBM each (64 logical NeuronCores at LNC 2), 192 vCPUs, 2 TB of memory (AWS's published specification) |
 | Compile host | any x86_64 host with Docker; no NeuronCore needed. `compile` runs as many neuronx-cc processes at once as host memory admits, 30 GB of available memory each by default (`--mem-per-compile-gb`), so its memory and cores set the compile time |
-| Software | Docker, and the image built from `docker/`: Neuron SDK 2.32 (neuronx-cc 2.27), Python 3.13, its base image pinned by digest. The base image is about an 8 GB download |
+| Software | Docker, and the image built from `docker/`: Neuron SDK 2.34 (neuronx-cc 2.29), Python 3.13, on Ubuntu 24.04 pinned by digest; every Neuron package and every Python package at an exact version, by hash. The build downloads 1.4 GB of Python wheels (the compiler and torch are most of it) plus the Ubuntu and AWS packages |
 | Model | `zai-org/GLM-5.3-Flash` at revision `eb9eb208eb0d988989d07a6a12d0fdeb5f52574a`, FP8 weights as released, 328 GB: the same revision for compiling and serving |
-| Disk | on each host, the built image (26.7 GB); on the compile host, the compile output under `$OUT`; on the serving host, the checkpoint (328 GB) and the compile cache |
+| Disk | on each host, the built image (8.1 GB); on the compile host, the compile output under `$OUT`; on the serving host, the checkpoint (328 GB) and the compile cache |
 | Time | building the compile cache takes hours. Start-up loads the weights and warms every compiled graph, one engine at a time, and each engine has `--startup-timeout` (default 3600 s) to come up |
 | Cost | one trn2.48xlarge for as long as it serves; [RESULTS.md](RESULTS.md) gives the cost per million tokens and per request at the capacity-block and spot prices |
 
@@ -34,8 +34,11 @@ docker build -f docker/Dockerfile \
 ```
 
 The build checks every Neuron piece TrnRT imports and its version, and that the image's transformers has `glm5_next`
-(`docker/check_image.py`). Build the image on the compile host and on the serving host: the base image is about an
-8 GB download, and the built image takes 26.7 GB of disk.
+(`docker/check_image.py`). Build the image on the compile host and on the serving host: the build downloads 1.4 GB of Python
+wheels (the compiler and torch are most of it) plus the Ubuntu and AWS packages, and the built image takes 8.1 GB of disk. The image is not built
+from an AWS Neuron image: no SDK 2.34 image carries the stack TrnRT runs on (libtorch-neuronx-lite 2.11 with torch 2.11 on
+Python 3.13), so `docker/Dockerfile` installs Neuron's own packages from AWS's apt and pip repositories at exact versions
+([requirements/README.md](../requirements/README.md)).
 
 ### 3. Build the compile cache (CPU host)
 

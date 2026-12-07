@@ -1332,12 +1332,12 @@ if nki is not None:  # moe_dedupe_v10 (its own block and revision, REV10)
               nl.ndarray((128, C, BL), dtype=nl.bfloat16, buffer=nl.sbuf))
         yb = (nl.ndarray((128, G32, BL), dtype=nl.bfloat16, buffer=nl.sbuf),  # [p, h // 128, lane]
               nl.ndarray((128, G32, BL), dtype=nl.bfloat16, buffer=nl.sbuf))
-        mmb = (nl.ndarray((128, Q, L, 2), dtype=nl.bfloat16, buffer=nl.sbuf),  # [o, slot, lane, half] g masked
-               nl.ndarray((128, Q, L, 2), dtype=nl.bfloat16, buffer=nl.sbuf),
-               nl.ndarray((128, Q, L, 2), dtype=nl.bfloat16, buffer=nl.sbuf))
-        a2b = (nl.ndarray((128, Q, L, 2), dtype=nl.bfloat16, buffer=nl.sbuf),  # [q, slot, lane, half] a masked
-               nl.ndarray((128, Q, L, 2), dtype=nl.bfloat16, buffer=nl.sbuf),
-               nl.ndarray((128, Q, L, 2), dtype=nl.bfloat16, buffer=nl.sbuf))
+        mmb = (nl.ndarray((128, Q, 2, L), dtype=nl.bfloat16, buffer=nl.sbuf),  # [o, slot, half, lane] g masked
+               nl.ndarray((128, Q, 2, L), dtype=nl.bfloat16, buffer=nl.sbuf),
+               nl.ndarray((128, Q, 2, L), dtype=nl.bfloat16, buffer=nl.sbuf))
+        a2b = (nl.ndarray((128, Q, 2, L), dtype=nl.bfloat16, buffer=nl.sbuf),  # [q, slot, half, lane] a masked
+               nl.ndarray((128, Q, 2, L), dtype=nl.bfloat16, buffer=nl.sbuf),
+               nl.ndarray((128, Q, 2, L), dtype=nl.bfloat16, buffer=nl.sbuf))
         # the groups' scales, copied out of the expert buffers in stage A (by the scalar engine), so
         # that the buffers' last readers are the tensor engine's down matmuls and the next loads
         # into them wait on nothing else
@@ -1473,12 +1473,15 @@ if nki is not None:  # moe_dedupe_v10 (its own block and revision, REV10)
         pg_r = (nl.ndarray((128, Q, C, L), dtype=nl.float32, buffer=nl.psum),
                 nl.ndarray((128, Q, C, L), dtype=nl.float32, buffer=nl.psum),
                 nl.ndarray((128, Q, C, L), dtype=nl.float32, buffer=nl.psum))
-        pf_r = (nl.ndarray((128, Q, L, 2), dtype=nl.float32, buffer=nl.psum),
-                nl.ndarray((128, Q, L, 2), dtype=nl.float32, buffer=nl.psum),
-                nl.ndarray((128, Q, L, 2), dtype=nl.float32, buffer=nl.psum))
-        pd_r = (nl.ndarray((128, Q, C2, L, 2), dtype=nl.float32, buffer=nl.psum),
-                nl.ndarray((128, Q, C2, L, 2), dtype=nl.float32, buffer=nl.psum),
-                nl.ndarray((128, Q, C2, L, 2), dtype=nl.float32, buffer=nl.psum))
+        # The fold and down outputs (and mmb, a2b) hold the lanes innermost, [.., half, lane]: the drain's source and its
+        # destination yb [p, h // 128, lane] are then contiguous in the lane, where [.., lane, half] made every element a
+        # strided access (the drain was 3.4x slower). Each matmul column is computed on its own, so the values are the same.
+        pf_r = (nl.ndarray((128, Q, 2, L), dtype=nl.float32, buffer=nl.psum),
+                nl.ndarray((128, Q, 2, L), dtype=nl.float32, buffer=nl.psum),
+                nl.ndarray((128, Q, 2, L), dtype=nl.float32, buffer=nl.psum))
+        pd_r = (nl.ndarray((128, Q, C2, 2, L), dtype=nl.float32, buffer=nl.psum),
+                nl.ndarray((128, Q, C2, 2, L), dtype=nl.float32, buffer=nl.psum),
+                nl.ndarray((128, Q, C2, 2, L), dtype=nl.float32, buffer=nl.psum))
 
         # Step i: the loads of group i + PD, stage A (gate_up, scales) of group i, then stage B
         # (fold, SiLU) and stage C (down, output) of group i - 1. The expert DMAs are the long
@@ -1531,10 +1534,16 @@ if nki is not None:  # moe_dedupe_v10 (its own block and revision, REV10)
                 nisa.dma_copy(dst=XL, src=x.ap(pattern=[[H, BL], [1, H]], offset=0,
                                                vector_offset=tkr[pa].ap(pattern=[[1, BL], [1, 1]], offset=0),
                                                indirect_dim=0))
-                for c in range(C):
-                    px = nl.ndarray((128, BL), dtype=nl.float32, buffer=nl.psum)
-                    nisa.nc_matmul(dst=px, stationary=XL[:, c * 128:(c + 1) * 128], moving=idn[0:BL, 0:BL], accumulate=False)
-                    nisa.activation(dst=xg[pa][:, c, :], op=nl.copy, data=px)
+                # XW transposes into one PSUM tile and one drain (the same copy, XW tiles an instruction): with one tile a
+                # transpose, the scalar engine's drain of the one before it was the chain the tensor engine's stream waited on
+                XW = 8 if C % 8 == 0 else 4 if C % 4 == 0 else 1
+                for c0 in range(0, C, XW):
+                    px = nl.ndarray((128, XW, BL), dtype=nl.float32, buffer=nl.psum)
+                    for k in range(XW):
+                        c = c0 + k
+                        nisa.nc_matmul(dst=px[:, k, :], stationary=XL[:, c * 128:(c + 1) * 128], moving=idn[0:BL, 0:BL],
+                                       accumulate=False)
+                    nisa.activation(dst=xg[pa][:, c0:c0 + XW, :], op=nl.copy, data=px)
             if g_lo <= it < g_hi:  # stage A of group it
                 gq = it
                 pa = (gq // QB_) % 2
@@ -1554,8 +1563,8 @@ if nki is not None:  # moe_dedupe_v10 (its own block and revision, REV10)
                 nisa.tensor_tensor(dst=q.permute((0, 1, 3, 2)), data1=pg, data2=sg, op=nl.multiply)
                 g = g_r[gq % 3]
                 nisa.tensor_reduce(dst=g, op=nl.add, data=q, axis=3)
-                nisa.tensor_tensor(dst=mmb[gq % 3], data1=g.expand_dim(3).broadcast(3, 2),
-                                   data2=mh.expand_dim(1).expand_dim(1).broadcast(1, Q).broadcast(2, L), op=nl.multiply)
+                nisa.tensor_tensor(dst=mmb[gq % 3], data1=g.expand_dim(2).broadcast(2, 2),
+                                   data2=mh.expand_dim(1).broadcast(1, Q).expand_dim(3).broadcast(3, L), op=nl.multiply)
             if g_lo + 1 <= it <= g_hi:  # stages B and C of group it - 1
                 gq = it - 1
                 bk = (gq * Q * L) // BL
@@ -1568,13 +1577,13 @@ if nki is not None:  # moe_dedupe_v10 (its own block and revision, REV10)
                 sl = sl_r[gq % 3]
                 au = au_r[gq % 3]
                 if act == 0:  # silu(gate) * up
-                    nisa.activation(dst=sl, op=nl.silu, data=pf[:, :, :, 0])
-                    nisa.tensor_tensor(dst=au, data1=sl, data2=pf[:, :, :, 1], op=nl.multiply)
+                    nisa.activation(dst=sl, op=nl.silu, data=pf[:, :, 0, :])
+                    nisa.tensor_tensor(dst=au, data1=sl, data2=pf[:, :, 1, :], op=nl.multiply)
                 else:  # gate clamped from above, up into [-limit, limit] (ACTS)
                     gc = nl.ndarray((128, Q, L), dtype=f32, buffer=nl.sbuf)
-                    nisa.tensor_scalar(dst=gc, data=pf[:, :, :, 0], op0=nl.minimum, operand0=limit)
+                    nisa.tensor_scalar(dst=gc, data=pf[:, :, 0, :], op0=nl.minimum, operand0=limit)
                     uc = nl.ndarray((128, Q, L), dtype=f32, buffer=nl.sbuf)
-                    nisa.tensor_scalar(dst=uc, data=pf[:, :, :, 1], op0=nl.maximum, operand0=-limit, op1=nl.minimum,
+                    nisa.tensor_scalar(dst=uc, data=pf[:, :, 1, :], op0=nl.maximum, operand0=-limit, op1=nl.minimum,
                                        operand1=limit)
                     if act == 1:  # silu(gc) * uc
                         nisa.activation(dst=sl, op=nl.silu, data=gc)
@@ -1585,8 +1594,8 @@ if nki is not None:  # moe_dedupe_v10 (its own block and revision, REV10)
                         nisa.scalar_tensor_tensor(dst=au, data=uc, op0=nl.add, operand0=1.0, op1=nl.multiply, operand1=sl)
                 # a2[q, s, l, half] = a[q % 64, s, l] * [q // 64 == half]: the two H halves of
                 # w_down are stacked on the partitions
-                nisa.tensor_tensor(dst=a2b[gq % 3], data1=au.expand_dim(3).broadcast(3, 2),
-                                   data2=mh.expand_dim(1).expand_dim(1).broadcast(1, Q).broadcast(2, L), op=nl.multiply)
+                nisa.tensor_tensor(dst=a2b[gq % 3], data1=au.expand_dim(2).broadcast(2, 2),
+                                   data2=mh.expand_dim(1).broadcast(1, Q).expand_dim(3).broadcast(3, L), op=nl.multiply)
                 # C: down, scales, into the block's output columns
                 bq = bufs[gq % NR]
                 pd = pd_r[gq % 3]
@@ -1598,26 +1607,28 @@ if nki is not None:  # moe_dedupe_v10 (its own block and revision, REV10)
                 # y[h], h = half * H/2 + c' * 128 + p: pd[p, s, c', l, half] * s_down[p, 2 c' + half],
                 # into yb[p, half * C2 + c', lane]; one instruction per slot (each its own expert)
                 for s in range(Q):
-                    sd = sd_r[gq % 3][:, s, :].reshape_dim(1, (C2, 1, 2)).broadcast(2, L)
-                    ybv = yb[pa][:, :, l0 + s * L:l0 + (s + 1) * L].reshape_dim(1, (2, C2)).permute((0, 2, 3, 1))
+                    sd = sd_r[gq % 3][:, s, :].reshape_dim(1, (C2, 2, 1)).broadcast(3, L)
+                    ybv = yb[pa][:, :, l0 + s * L:l0 + (s + 1) * L].reshape_dim(1, (2, C2)).permute((0, 2, 1, 3))
                     nisa.tensor_tensor(dst=ybv, data1=pd[:, s], data2=sd, op=nl.multiply)
                 rel = bk - b_lo
-                if gq % QB_ == QB_ - 1 and (rel % 2 == 1 or bk == b_hi - 1):  # this block and the one before: transposed
-                    blks = []
-                    if rel % 2 == 1:
-                        blks.append(bk - 1)
-                    blks.append(bk)
-                    yts = []
-                    for b in blks:
-                        yt = nl.ndarray((BL, G32, 128), dtype=nl.bfloat16, buffer=nl.sbuf)  # [lane, h // 128, p]
-                        for g4 in range(NH):
-                            pt = nl.ndarray((BL, 4, 128), dtype=nl.float32, buffer=nl.psum)
-                            for k in range(4):
-                                nisa.nc_matmul(dst=pt[:, k, :], stationary=yb[b % 2][:, g4 * 4 + k, :], moving=idn,
-                                               accumulate=False)
-                            nisa.activation(dst=yt[:, g4 * 4:(g4 + 1) * 4, :], op=nl.copy, data=pt)
-                        yts.append(yt)
-                    pend = [it + DR, blks, yts, rel]
+                # nl.no_reorder: neuronx-cc 2.29's scheduler moves these transposes (2.27 kept program order): 2.33 -> 2.04 ms at v2_T512
+                with nl.no_reorder():
+                    if gq % QB_ == QB_ - 1 and (rel % 2 == 1 or bk == b_hi - 1):  # this block and the one before: transposed
+                        blks = []
+                        if rel % 2 == 1:
+                            blks.append(bk - 1)
+                        blks.append(bk)
+                        yts = []
+                        for b in blks:
+                            yt = nl.ndarray((BL, G32, 128), dtype=nl.bfloat16, buffer=nl.sbuf)  # [lane, h // 128, p]
+                            for g4 in range(NH):
+                                pt = nl.ndarray((BL, 4, 128), dtype=nl.float32, buffer=nl.psum)
+                                for k in range(4):
+                                    nisa.nc_matmul(dst=pt[:, k, :], stationary=yb[b % 2][:, g4 * 4 + k, :], moving=idn,
+                                                   accumulate=False)
+                                nisa.activation(dst=yt[:, g4 * 4:(g4 + 1) * 4, :], op=nl.copy, data=pt)
+                            yts.append(yt)
+                        pend = [it + DR, blks, yts, rel]
             if len(pend) > 0 and pend[0] == it:  # the pending route: its lanes' outputs into their tokens
                 blks = pend[1]
                 yts = pend[2]

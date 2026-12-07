@@ -6,7 +6,7 @@ mhc_pre's, the FFN side's j-major front (mhc_fnj) is mhc_split's front but its n
 broadcast is the KDA shell's. Each source pin is shown to fail on a planted source.
 
 In the simulator (the Neuron venv): every kernel against its emulation, the served forms against the forms they
-replaced, bit for bit where the arithmetic is the same, and the parser frontend takes them for trn2.
+replaced, bit for bit where the arithmetic is the same, and the tracer frontend takes them for trn2.
 """
 
 from __future__ import annotations
@@ -102,7 +102,7 @@ def test_mix_simulator_equals_emulation(T, H, monkeypatch):
 
 @needs_nki
 @pytest.mark.parametrize("T", [1, 8])
-def test_mix_parser_takes_the_kernel(T):
+def test_mix_frontend_takes_the_kernel(T):
     import ml_dtypes
     from nki.compiler.frontend import FrontendKind, source_to_mlir
 
@@ -117,7 +117,7 @@ def test_mix_parser_takes_the_kernel(T):
             hc=HC,
             rev=mm.REV,
             target="trn2",
-            frontend=FrontendKind.PARSER,
+            frontend=FrontendKind.TRACER,
         )
     )
 
@@ -328,13 +328,12 @@ def test_sinkhorn_eps_in_the_reduce(T, monkeypatch):
         )
         return m.count("nisa.tensor_scalar_arith")
 
-    for fe in (FrontendKind.PARSER, FrontendKind.TRACER):
-        assert adds(0, fe) - adds(1, fe) == 2 * ITERS - 1, fe
+    assert adds(0, FrontendKind.TRACER) - adds(1, FrontendKind.TRACER) == 2 * ITERS - 1
 
 
 @needs_nki
 @pytest.mark.parametrize("T", [1, 8])
-def test_pre_parser_takes_the_kernel(T):
+def test_pre_frontend_takes_the_kernel(T):
     import ml_dtypes
     from nki.compiler.frontend import FrontendKind, source_to_mlir
 
@@ -354,7 +353,7 @@ def test_pre_parser_takes_the_kernel(T):
             rev=mp.REV,
             skf=mp.SK,
             target="trn2",
-            frontend=FrontendKind.PARSER,
+            frontend=FrontendKind.TRACER,
         )
     )
 
@@ -555,9 +554,21 @@ NAMED = [
 ]
 
 
+NR_MIX = "nl.no_reorder() if nr_mix else contextlib.nullcontext()"  # front_body's optional program-order block
+
+
 def _stmts(f: ast.FunctionDef) -> list:
+    """The body's statements; front_body's pre-mix sits in the `with (nl.no_reorder() if nr_mix else nullcontext())` block,
+    which only mhc_front's kernel turns on, and is read here as the statements inside it: the block changes the order the
+    scheduler may use, not one instruction."""
     doc = isinstance(f.body[0], ast.Expr) and isinstance(f.body[0].value, ast.Constant)
-    return [ast.unparse(s) for s in (f.body[1:] if doc else f.body)]
+    out = []
+    for s in f.body[1:] if doc else f.body:
+        if isinstance(s, ast.With) and len(s.items) == 1 and ast.unparse(s.items[0].context_expr) == NR_MIX:
+            out += [ast.unparse(b) for b in s.body]
+        else:
+            out.append(ast.unparse(s))
+    return out
 
 
 def _fnj_pin_errors(split: str, fnj: str) -> list:
@@ -739,3 +750,26 @@ def test_fnj_wrong_layout_fails(monkeypatch, name):
         monkeypatch, _k_front_fnj, S, _bf(WRONG[name](torch.from_numpy(fn.astype(np.float32)))), base, scale
     )
     assert not _same(ref, got)[1], f"{name}: post passed the bitwise check"
+
+
+# -- the pre-mix in program order from T 18 on (nr_mix) -------------------------------------------------------------
+
+
+def _default(src: str, fn: str, arg: str):
+    f = _fn(src, fn)
+    names = [a.arg for a in f.args.args]
+    return ast.unparse(f.args.defaults[len(f.args.defaults) - len(names) + names.index(arg)])
+
+
+def test_the_pre_mix_keeps_program_order_only_from_18_rows_in_the_two_served_kernels():
+    """pre_body and front_body take `nr_mix` (default False: every other caller's instruction stream, the FFN side's j-major
+    copy included, is what it was); mhc_pre's kernel and mhc_front's turn it on from 18 rows. neuronx-cc 2.29's scheduler moves
+    the pre-mix's vector instructions, and below 18 rows the program order measured neutral or slower."""
+    psrc, ssrc, fsrc = [(KDIR / f"{n}.py").read_text() for n in ("mhc_pre", "mhc_split", "mhc_front")]
+    assert _default(psrc, "pre_body", "nr_mix") == "False" and _default(ssrc, "front_body", "nr_mix") == "False"
+    assert "nr_mix=S.shape[0] >= 18" in psrc and "nr_mix=T >= 18" in fsrc
+    assert "nr_mix" not in (KDIR / "mhc_fnj.py").read_text()
+    for src, fn in ((psrc, "pre_body"), (ssrc, "front_body")):
+        blocks = [s for s in ast.walk(_fn(src, fn)) if isinstance(s, ast.With)]
+        assert [ast.unparse(b.items[0].context_expr) for b in blocks] == [NR_MIX]
+        assert "import contextlib" in src

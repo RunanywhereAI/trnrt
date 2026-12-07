@@ -73,7 +73,9 @@ if nki is not None:
         """mhc_pre's kernel less the Sinkhorn: the same arguments; returns (x bf16 [T, H], post fp32 [T, hc], c fp32
         [T, hc * hc]), c the Sinkhorn's input (softmax + eps) in comb's place; rev this module's source revision."""
         T = S.shape[0]
-        x_out, post_out, c_out, cp, _ = MS.front_body_k(S, fn, base, scale, hc, iters, eps, rms_eps, sig, skf)
+        # the pre-mix in program order from T 18 on (front_body's nr_mix): faster there on 2.34, neutral or slower below
+        x_out, post_out, c_out, cp, _ = MS.front_body_k(S, fn, base, scale, hc, iters, eps, rms_eps, sig, skf,
+                                                        nr_mix=T >= 18)
         if skf == 0:
             nisa.dma_copy(dst=c_out.ap(pattern=[[hc * hc, T], [hc, hc], [1, hc]], offset=0), src=cp)
         else:  # the padded tile's inner hc x hc (its eps row and column are the consumer's memset)

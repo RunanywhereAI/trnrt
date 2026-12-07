@@ -85,3 +85,31 @@ def test_the_detector_finds_every_spelling_and_every_call():
         n, bad = fused_calls(ok + plant + "\n")
         assert n == 3 and len(bad) == 1, (plant, n, bad)
     assert fused_calls("dsa_sat.sat(q, rbits2=4)\n") == (1, [])  # the first stage's own width is another argument
+
+
+def _calls_named(src: str, attr: str) -> list[ast.Call]:
+    return [
+        n
+        for n in ast.walk(ast.parse(src))
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == attr
+    ]
+
+
+def test_the_plain_mtp_layers_sat_call_passes_pw_1():
+    """The plain MTP layer (attention_cp's `ffn is None` branch) calls dsa_sat.sat for the section and the tail only. With the
+    default pw 0 the call did not pass the build's T 2 and T 8 reference checks; with pw 1 it does (program 0 writes every
+    send row HBM -> HBM and program 1 none: on the device, program 1's SBUF-sourced rows were invisible to program 0 after a
+    core barrier). The fused satwf call beside it already passes pw=1. The one sat call in trnrt/ states pw=1, and the
+    kernel's wrapper still defaults it to 0."""
+    import inspect
+
+    calls = []
+    for p in sorted(TRNRT.rglob("*.py")):
+        if p.parent.name != "kernels":
+            calls += [(p, c) for c in _calls_named(p.read_text(), "sat") if ast.unparse(c.func) == "dsa_sat.sat"]
+    assert len(calls) == 1 and calls[0][0].name == "mla.py", calls
+    kw = {k.arg: ast.unparse(k.value) for k in calls[0][1].keywords if k.arg}
+    assert kw["pw"] == "1" and kw["il"] == "1", kw
+    assert inspect.signature(dsa_sat.sat).parameters["pw"].default == 0
+    satwf = [c for c in _calls_named((TRNRT / "models" / "mla.py").read_text(), "satwf") if c.keywords]
+    assert satwf and all("pw" in {k.arg for k in c.keywords} for c in satwf)

@@ -77,3 +77,18 @@ def test_sel2g_dispatch_reads_the_table_in_either_form(monkeypatch):
     monkeypatch.setattr(dsa_satwf, "SEL2G", False)
     assert dsa_satwf.satwf(1, 2, 3, "p3072", comb_a=0) == ("pre", (1, 2, 3, "p3072"), {"comb_a": 0})
     assert dsa_satwf.satwf(comb_a=0) == ("pre", (), {"comb_a": 0})
+
+
+def test_the_copy_keeps_sel2s_score_pipeline_unwrapped():
+    """dsa_shell's sel2 runs its indexer-score pipeline under nl.no_reorder (neuronx-cc 2.29's scheduler moves its engine
+    work); dsa_sel2g, and dsa_sel2gc generated from it, keep it as it was, so those files' own source is unchanged. The
+    generator removes the wrapper and refuses a source that does not carry exactly one."""
+    m = _tool("make_sel2g")
+    with open(m.SRC) as f:
+        src = f.read()
+    sel2 = src[src.index("    def dsa_shell_sel2_kernel(") :]
+    assert sel2.count("with nl.no_reorder():") == 1
+    out = m.transform(src)
+    assert "no_reorder" not in out
+    with pytest.raises(ValueError, match="expected one"):
+        m.transform(src.replace("with nl.no_reorder():", "if True:"))

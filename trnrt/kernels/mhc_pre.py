@@ -28,6 +28,7 @@ projection should also differ from the host only in summation order. [unverified
 
 from __future__ import annotations
 
+import contextlib
 import zlib
 
 import torch
@@ -84,7 +85,8 @@ except ImportError:
 
 
 if nki is not None:
-    def pre_body(S, fn, base, scale, hc: int, iters: int, eps: float, rms_eps: float, sig: int, skf: int):
+    def pre_body(S, fn, base, scale, hc: int, iters: int, eps: float, rms_eps: float, sig: int, skf: int,
+                 nr_mix: bool = False):
         """mhc_pre_kernel's body, verbatim, as a function another kernel can call (kernels/ffn_half.py):
         the same instructions in the same order. Returns (x_out, post_out, comb_out, xb): the kernel's three outputs
         and xb, x in h-layout [128, T, W] bf16 in SBUF (h = p W + j)."""
@@ -242,28 +244,31 @@ if nki is not None:
             nisa.dma_copy(dst=comb_out.ap(pattern=[[hc * hc, T], [hc, hc], [1, hc]], offset=0), src=cp[:, 0:hc, 0:hc])
         # the pre-mix in h-layout (h = p W + j): pre on every partition by a stride-0 read of its HBM copy, then
         # x = pre_0 S_0 + pre_1 S_1 + ... in fp32 and _round's barrier (c = 65537 x; hi = c - (c - x)), bf16 out
-        if not PBC:
-            pb = nl.ndarray((P, T, hc), dtype=f32, buffer=nl.sbuf)
-            nisa.dma_copy(dst=pb, src=pscr.ap(pattern=[[0, P], [hc, T], [1, hc]], offset=0))
-        sh = nl.ndarray((P, hc, T, W), dtype=bf16, buffer=nl.sbuf)
-        for n in range(hc):
-            nisa.dma_copy(dst=sh[:, n, :, :], src=S.ap(pattern=[[W, P], [F, T], [1, W]], offset=n * H))
-        x = nl.ndarray((P, T, W), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=x, data1=pb.ap(pattern=[[T * hc, P], [hc, T], [0, W]], offset=0), data2=sh[:, 0, :, :],
-                           op=nl.multiply, engine=nisa.vector_engine)
-        for n in range(1, hc):
-            pr = nl.ndarray((P, T, W), dtype=f32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=pr, data1=pb.ap(pattern=[[T * hc, P], [hc, T], [0, W]], offset=n),
-                               data2=sh[:, n, :, :], op=nl.multiply, engine=nisa.vector_engine)
-            nisa.tensor_tensor(dst=x, data1=x, data2=pr, op=nl.add, engine=nisa.vector_engine)
-        cx = nl.ndarray((P, T, W), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=cx, data=x, op0=nl.multiply, operand0=65537.0, engine=nisa.vector_engine)
-        dx = nl.ndarray((P, T, W), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=dx, data1=cx, data2=x, op=nl.subtract, engine=nisa.vector_engine)
-        nisa.tensor_tensor(dst=cx, data1=cx, data2=dx, op=nl.subtract, engine=nisa.vector_engine)
-        xb = nl.ndarray((P, T, W), dtype=bf16, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=xb, src=cx, engine=nisa.vector_engine)
-        nisa.dma_copy(dst=x_out.ap(pattern=[[W, P], [H, T], [1, W]], offset=0), src=xb)
+        # nr_mix: the pre-mix keeps program order under neuronx-cc 2.29 (its scheduler moves these vector instructions;
+        # mhc_pre at T >= 18 was 8 % slower than on 2.27); default off, other callers' instruction streams unchanged
+        with (nl.no_reorder() if nr_mix else contextlib.nullcontext()):
+            if not PBC:
+                pb = nl.ndarray((P, T, hc), dtype=f32, buffer=nl.sbuf)
+                nisa.dma_copy(dst=pb, src=pscr.ap(pattern=[[0, P], [hc, T], [1, hc]], offset=0))
+            sh = nl.ndarray((P, hc, T, W), dtype=bf16, buffer=nl.sbuf)
+            for n in range(hc):
+                nisa.dma_copy(dst=sh[:, n, :, :], src=S.ap(pattern=[[W, P], [F, T], [1, W]], offset=n * H))
+            x = nl.ndarray((P, T, W), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=x, data1=pb.ap(pattern=[[T * hc, P], [hc, T], [0, W]], offset=0),
+                               data2=sh[:, 0, :, :], op=nl.multiply, engine=nisa.vector_engine)
+            for n in range(1, hc):
+                pr = nl.ndarray((P, T, W), dtype=f32, buffer=nl.sbuf)
+                nisa.tensor_tensor(dst=pr, data1=pb.ap(pattern=[[T * hc, P], [hc, T], [0, W]], offset=n),
+                                   data2=sh[:, n, :, :], op=nl.multiply, engine=nisa.vector_engine)
+                nisa.tensor_tensor(dst=x, data1=x, data2=pr, op=nl.add, engine=nisa.vector_engine)
+            cx = nl.ndarray((P, T, W), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=cx, data=x, op0=nl.multiply, operand0=65537.0, engine=nisa.vector_engine)
+            dx = nl.ndarray((P, T, W), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=dx, data1=cx, data2=x, op=nl.subtract, engine=nisa.vector_engine)
+            nisa.tensor_tensor(dst=cx, data1=cx, data2=dx, op=nl.subtract, engine=nisa.vector_engine)
+            xb = nl.ndarray((P, T, W), dtype=bf16, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=xb, src=cx, engine=nisa.vector_engine)
+            nisa.dma_copy(dst=x_out.ap(pattern=[[W, P], [H, T], [1, W]], offset=0), src=xb)
         return x_out, post_out, comb_out, xb
 
     @nki.jit
@@ -272,7 +277,9 @@ if nki is not None:
         """See the module docstring. S bf16 [T, hc H] (T <= MAX_T), fn bf16 [2 hc + hc^2, hc H], base fp32 [2 hc +
         hc^2], scale fp32 [3]; rev this module's source revision. Returns (x bf16 [T, H], post fp32 [T, hc], comb fp32
         [T, hc * hc])."""
-        x_out, post_out, comb_out, _ = pre_body(S, fn, base, scale, hc, iters, eps, rms_eps, sig, skf)
+        # the pre-mix in program order from T 18 on (pre_body's nr_mix): faster there on 2.34, neutral or slower below
+        x_out, post_out, comb_out, _ = pre_body(S, fn, base, scale, hc, iters, eps, rms_eps, sig, skf,
+                                                nr_mix=S.shape[0] >= 18)
         return x_out, post_out, comb_out
 else:
     mhc_pre_kernel = None

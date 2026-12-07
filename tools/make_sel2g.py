@@ -28,10 +28,33 @@ def _once(s: str, a: str, b: str) -> str:
     return s.replace(a, b)
 
 
+def _unwrap_no_reorder(body: str) -> str:
+    """dsa_shell's sel2 runs its indexer-score pipeline under `with nl.no_reorder():` (neuronx-cc 2.29's scheduler moves that
+    pipeline's engine work). The generalised copy keeps the pipeline unwrapped, as it was when it was generated: the file's own
+    source is unchanged. (Its revision, and dsa_sel2gc's, still fold dsa_shell's REV2, which moves with the wrapper.) The
+    comment above the `with` goes, and the block under it moves back four columns."""
+    lines = body.split("\n")
+    at = [k for k, ln in enumerate(lines) if ln.strip() == "with nl.no_reorder():"]
+    if len(at) != 1:
+        raise ValueError(f"expected one `with nl.no_reorder():` in the sel2 body ({len(at)})")
+    i = at[0]
+    pad = len(lines[i]) - len(lines[i].lstrip())
+    j = i + 1
+    while j < len(lines) and (not lines[j].strip() or len(lines[j]) - len(lines[j].lstrip()) > pad):
+        j += 1
+    c = i
+    while c > 0 and lines[c - 1].startswith(" " * pad + "#"):
+        c -= 1
+    block = [ln[4:] if ln.strip() else ln for ln in lines[i + 1 : j]]
+    return "\n".join(lines[:c] + block + lines[j:])
+
+
 def transform(src: str) -> str:
     c2 = _slice(src, "    def _compact2(X, ii, bb):\n", "    _C2S_G = 4")
     c2s = _slice(src, "    def _compact2s(X, ii, bb):\n", "    @nki.jit\n    def dsa_shell_sel2_kernel(")
-    body = _slice(src, "    def dsa_shell_sel2_kernel(", "\nelse:\n    dsa_shell_sel2_kernel = None")
+    body = _unwrap_no_reorder(
+        _slice(src, "    def dsa_shell_sel2_kernel(", "\nelse:\n    dsa_shell_sel2_kernel = None")
+    )
     # _compact2: the transposes and the prefix matmuls on each chunk's own width
     c2 = _once(c2, "    def _compact2(X, ii, bb):\n", "    def _compact2g(X, ii, bb):\n")
     c2 = _once(

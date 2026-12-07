@@ -1,0 +1,32 @@
+# The image's Python environment (docker/Dockerfile): the Neuron SDK 2.34 pieces TrnRT imports, CPU torch, and
+# everything they and TrnRT need, one hash-locked install. Input to `uv pip compile` (see requirements/README.md);
+# the lock is image.txt.
+#
+# The Neuron wheels are named by exact URL on the Neuron pip index, never by a bare name: PyPI has unrelated packages
+# called nki (0.0.1), neuronx-cc and libtorch-neuronx-lite, and an index search could install them. The versions are the
+# Neuron SDK 2.34 stack: neuronx-cc 2.29.16866.0+afdc7c06, nki 0.8.0+44686950052.g5b291982,
+# libtorch-neuronx-lite 2.11.0.1.0.4452+284c23a0 (the torch-2.11 build of that Lite), with torch-xla 2.11.0 as Lite requires.
+# nkilib is not listed: it ships inside the neuronx-cc wheel.
+nki @ https://pip.repos.neuron.amazonaws.com/nki/nki-0.8.0%2B44686950052.g5b291982-cp313-cp313-linux_x86_64.whl
+neuronx-cc @ https://pip.repos.neuron.amazonaws.com/neuronx-cc/neuronx_cc-2.29.16866.0%2Bafdc7c06-cp313-cp313-linux_x86_64.whl
+libtorch-neuronx-lite @ https://pip.repos.neuron.amazonaws.com/libtorch-neuronx-lite/libtorch_neuronx_lite-2.11.0.1.0.4452%2B284c23a0-cp313-cp313-linux_x86_64.whl
+torch-xla @ https://pip.repos.neuron.amazonaws.com/torch-xla/torch_xla-2.11.0-cp313-cp313-manylinux_2_28_x86_64.whl
+torch @ https://download.pytorch.org/whl/cpu/torch-2.11.0%2Bcpu-cp313-cp313-manylinux_2_28_x86_64.whl
+setuptools==80.10.2
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface_hub==1.33.0
+fastapi==0.136.3
+uvicorn==0.55.0
+pydantic==2.14.3
+pytest==9.2.0
+numpy
+ml_dtypes
+httpx
+jinja2
+psutil
+PyYAML
+tqdm
+openai==3.2.0
+xgrammar==0.2.3
+transformers==5.17.0

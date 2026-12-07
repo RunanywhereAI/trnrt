@@ -298,7 +298,7 @@ def test_other_round_widths_are_the_same_selection(rbits, grid, monkeypatch):
 @needs_nki
 def test_wbit_rounds_reach_the_kernel(monkeypatch):
     """The positive control for the round width: with g > 1 every round is one count matmul, so the trace holds
-    1 + ceil(31 / w) + 1 + ceil(nbits / w) of them (sign, radix, above, ties), for both frontends. Were the width not
+    1 + ceil(31 / w) + 1 + ceil(nbits / w) of them (sign, radix, above, ties). Were the width not
     to reach the kernel (shadowed, dropped), the equalities above would compare the 1-bit search with itself."""
     import numpy as np
     from nki.compiler.frontend import FrontendKind, source_to_mlir
@@ -310,8 +310,7 @@ def test_wbit_rounds_reach_the_kernel(monkeypatch):
     args = dk.kernel_inputs(pooled(8, 2112, g), 512, True)
     assert args["g"] > 1 and args["rbits"] == dk.RBITS
     nb = args["nbits"]
-    for fe in (FrontendKind.PARSER, FrontendKind.TRACER):
-        for w in (1, 2, 3):
-            a = dict(args, sc=np.asarray(args["sc"]), rbits=w)
-            m = str(source_to_mlir(dk.kernel(), **a, target="trn2", frontend=fe)).count("nisa.matmul")
-            assert m == 2 + -(-31 // w) + -(-nb // w), (fe, w, m)
+    for w in (1, 2, 3):
+        a = dict(args, sc=np.asarray(args["sc"]), rbits=w)
+        m = str(source_to_mlir(dk.kernel(), **a, target="trn2", frontend=FrontendKind.TRACER)).count("nisa.matmul")
+        assert m == 2 + -(-31 // w) + -(-nb // w), (w, m)

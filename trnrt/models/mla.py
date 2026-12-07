@@ -791,7 +791,7 @@ def attention_cp(model, layer, x, positions, slot_mapping, table, ffn=None):
             r_ = dsa_sat.sat(q_p, w2.float() * scale, layer.pool_key.view(-1, dsa_shell.PPP * Di), table, nloc,
                              positions, q_pre, layer.k_cache, layer.w_uv_t, layer.o_t, ident, keep, A, rank,
                              model.tp_size, m.softmax_scale, kp=kp, ns=dsa_decode.NCH * 128, nr=SEL2_NR, pf=SEL2_PF,
-                             il=1, cs=SEL2_CS)
+                             il=1, cs=SEL2_CS, pw=1)
             return r_[8]  # this rank's o_proj partial [T, H] (decoder._attn_all_reduce sums it over the world)
     if shell_sel:  # the scores, the selection and its compaction in one call
         from ..kernels import dsa_shell

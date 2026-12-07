@@ -12,7 +12,7 @@
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-fd7014?style=flat-square&labelColor=161515"></a>
   <img alt="Python 3.13" src="https://img.shields.io/badge/python-3.13-fd7014?style=flat-square&labelColor=161515">
   <img alt="AWS Trainium2" src="https://img.shields.io/badge/AWS-Trainium2-fd7014?style=flat-square&labelColor=161515">
-  <img alt="Neuron SDK 2.32" src="https://img.shields.io/badge/Neuron%20SDK-2.32-fd7014?style=flat-square&labelColor=161515">
+  <img alt="Neuron SDK 2.34" src="https://img.shields.io/badge/Neuron%20SDK-2.34-fd7014?style=flat-square&labelColor=161515">
 </p>
 
 <p align="center">
@@ -89,7 +89,7 @@ timed request per run can find it cached), trn2 delivers 0.89-1.00× H200's at 1
 trn2.48xlarge $2.235 per Trainium2 chip-hour ($35.76 per instance-hour), p5.48xlarge $5.970 per H100-hour, p5e.48xlarge
 $6.866 per H200-hour. Every trn2 point is a run of 0.2.0's code with the serve fixes, on 25 Nov 2026 (the 2.20
 acceptance dates from 0.2.0), with
-[benchmarks/](benchmarks/README.md) (the image from `docker/Dockerfile`, Neuron SDK 2.32, and a compile cache built from
+[benchmarks/](benchmarks/README.md) (the image from `docker/Dockerfile` as of release 0.4.0, Neuron SDK 2.32, and a compile cache built from
 source). GSM8K is 97.4-97.6% on the builds served with real acceptance (strict exact match, 5-shot, all 1,319 problems),
 and each passed a needle test (on its answers; a host-tier restore is not observable on this server). GPU numbers are
 InferenceX's public runs; we report no accuracy score for them and did not check them. Every table, source run and the method:
@@ -114,7 +114,7 @@ InferenceX's public runs; we report no accuracy score for them and did not check
 You need Docker, a `trn2.48xlarge` to serve on, and any x86_64 host to compile on. New to Trainium? Start with
 [docs/AWS.md](docs/AWS.md).
 
-**1. Build the image** (Neuron SDK 2.32 (neuronx-cc 2.27), Python 3.13)
+**1. Build the image** (Neuron SDK 2.34 (neuronx-cc 2.29), Python 3.13)
 
 ```bash
 git clone https://github.com/RunanywhereAI/trnrt.git && cd trnrt
@@ -179,7 +179,7 @@ eight engines of 8 ranks behind the router on port 8000. GLM-5.3 (`--preset glm5
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/support-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/support-light.svg">
-    <img alt="Hardware: AWS Trainium2 (trn2.48xlarge, 16 chips, 96 GiB HBM each, Neuron SDK 2.32), supported. Models: GLM-5.3-Flash (320B MoE, 18B active, FP8, 1M-token context), supported. Qwen3.8-27B (dense, BF16, 262,144-token context, qwen38 build), preview. GLM-5.3 (MoE, FP8, 4,096-token context, glm53 build), experimental. DeepSeek-V4.1-Flash (MoE, MXFP4 experts, first 4 layers, dsv41 build), experimental. More open models: coming soon." src="docs/assets/support-dark.svg" width="100%">
+    <img alt="Hardware: AWS Trainium2 (trn2.48xlarge, 16 chips, 96 GiB HBM each, Neuron SDK 2.34), supported. Models: GLM-5.3-Flash (320B MoE, 18B active, FP8, 1M-token context), supported. Qwen3.8-27B (dense, BF16, 262,144-token context, qwen38 build), preview. GLM-5.3 (MoE, FP8, 4,096-token context, glm53 build), experimental. DeepSeek-V4.1-Flash (MoE, MXFP4 experts, first 4 layers, dsv41 build), experimental. More open models: coming soon." src="docs/assets/support-dark.svg" width="100%">
   </picture>
 </p>
 
@@ -187,7 +187,7 @@ eight engines of 8 ranks behind the router on port 8000. GLM-5.3 (`--preset glm5
 |---|---|
 | **AWS Trainium2**, `trn2.48xlarge` (16 chips, LNC 2: 2 engines × TP 32 for GLM-5.3-Flash, 8 × TP 8 for Qwen3.8-27B, 1 × TP 64 for GLM-5.3 and DeepSeek-V4.1-Flash) | ✅ Supported |
 | **[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)** (320B MoE, 18B active, FP8, 1M-token context) | ✅ Supported |
-| **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (dense, Gated DeltaNet and gated attention, BF16) | 🔬 Preview: served on Trainium2 (`--preset qwen38`), checked against an fp32 reference ([results](docs/MODELS.md#on-trainium2)) |
+| **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (dense, Gated DeltaNet and gated attention, BF16) | 🔬 Preview: served on Trainium2 (`--preset qwen38`), checked against an fp32 reference ([results](docs/MODELS.md#on-trainium2)); measured on Neuron SDK 2.32, so run it on the 0.4.0 image (its kernel routes pin neuronx-cc 2.27) |
 | **[GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)** (MoE, latent attention with a sparse indexer, FP8) | 🧪 Experimental: runs on Trainium2 at 4,096 tokens (`--preset glm53`) ([results](docs/MODELS.md#on-trainium2)) |
 | **[DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)** (MoE with MXFP4 experts, compressed sparse attention, Engram) | 🧪 Experimental: its first 4 layers ran on Trainium2 (`--preset dsv41`), before a later fix to its selection ([results](docs/MODELS.md#on-trainium2)) |
 | More open models | 🔜 Coming soon. [Request a model](https://github.com/RunanywhereAI/trnrt/issues/new?template=30-model-request.yml) |

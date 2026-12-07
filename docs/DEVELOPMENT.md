@@ -14,8 +14,8 @@ interpreter's real path: `make dev PYTHON=/path/to/python3.13`. Without `make`, 
 
 ## Tests
 
-The suite runs on CPU, without a NeuronCore, on x86_64 Linux and on macOS. The image's versions are Python 3.13,
-transformers 5.17.0 and tokenizers 0.23.3. In the image:
+The suite runs on CPU, without a NeuronCore, on x86_64 Linux and on macOS. The image's versions are Python 3.13.13,
+torch 2.11.0, transformers 5.17.0 and tokenizers 0.23.3. In the image:
 
 ```bash
 docker run --rm --entrypoint python trnrt -m pytest

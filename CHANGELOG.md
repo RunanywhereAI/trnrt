@@ -5,6 +5,18 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ## [Unreleased]
 
+### Changed
+
+- The image is built on Neuron SDK 2.34 (neuronx-cc 2.29.16866.0, nki 0.8.0, libtorch-neuronx-lite 2.11.0.1.0.4452 with
+  torch 2.11.0, the Neuron runtime 2.36.8 and collectives 2.36.0), on Ubuntu 24.04 with Python 3.13.13. It is no longer
+  built on an AWS Neuron image, because none of the SDK 2.34 ones carries libtorch-neuronx-lite 2.11 and torch 2.11 on Python
+  3.13. `docker/Dockerfile` installs the Neuron packages from AWS's apt repository by full version and its Python
+  packages from `requirements/image.txt`, one hash-locked install in which the Neuron wheels are named by exact URL (PyPI
+  has unrelated packages called nki, neuronx-cc and libtorch-neuronx-lite). `docker/check_image.py` requires those exact
+  versions and the two Debian packages, and `benchmarks/versions.sh` records both. Rebuild the image and the compile
+  cache. Measurements in this repository stay labelled Neuron SDK 2.32: none has been repeated on 2.34, and Qwen3.8-27B
+  stays on the 0.4.0 image (its kernel routes pin neuronx-cc 2.27).
+
 ## [0.4.0] - 2026-12-01
 
 The model families on Trainium2. Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash ran on a trn2.48xlarge for the first time,

@@ -700,12 +700,20 @@ def test_the_image_inventory_finds_each_distribution_by_name_and_refuses_an_empt
     got = image_versions.python_versions(version)
     assert got["nki"] is None and got["libtorch-neuronx-lite"] == "libtorch-neuronx-lite-v"
     rows = [
-        "ii \taws-neuronx-runtime-lib\t2.34.10.0-ac18d186d",
+        "ii \taws-neuronx-runtime-lib\t2.36.8.0-bc66b3e06",
         "rc \taws-neuronx-collectives\t2.30.0.0-old",  # removed, its configuration kept: not in the image
         "un \taws-neuronx-gpsimd\t",  # known to dpkg, never installed
     ]
-    ok = NS(returncode=0, stdout="\n".join(rows) + "\n", stderr="")
-    assert image_versions.deb_versions(lambda *a, **k: ok) == {"aws-neuronx-runtime-lib": "2.34.10.0-ac18d186d"}
+    both = [rows[0], "ii \taws-neuronx-collectives\t2.36.0.0-b015ace79", rows[2]]
+    ok = NS(returncode=0, stdout="\n".join(both) + "\n", stderr="")
+    assert image_versions.deb_versions(lambda *a, **k: ok) == {
+        "aws-neuronx-runtime-lib": "2.36.8.0-bc66b3e06",
+        "aws-neuronx-collectives": "2.36.0.0-b015ace79",
+    }
+    # the runtime and collectives are required by name: one of them alone, or a removed one, is a partial inventory
+    one = NS(returncode=0, stdout="\n".join(rows) + "\n", stderr="")
+    with pytest.raises(SystemExit, match="not installed in the image: aws-neuronx-collectives"):
+        image_versions.deb_versions(lambda *a, **k: one)
     only_removed = NS(returncode=0, stdout=rows[1] + "\n", stderr="")
     with pytest.raises(SystemExit, match="no aws-neuronx"):
         image_versions.deb_versions(lambda *a, **k: only_removed)
@@ -778,12 +786,12 @@ def test_a_result_names_no_machine():
 
 
 def test_a_result_keeps_the_neuron_runtime_versions(tmp_path):
-    # versions.sh's output with the package versions of 25 Nov (the image id and revision are made up): the runtime's
+    # versions.sh's output with the SDK 2.34 package versions (the image id and revision are made up): the runtime's
     # four-part versions read as IPv4 addresses, and an earlier scrub replaced every one of them with <ip>
     versions = {
         "image": {"id": "sha256:0f1e2d3c", "trnrt_revision": "a1b2c3d4"},
         "image_contents": {
-            "deb": {"aws-neuronx-runtime-lib": "2.34.10.0-ac18d186d", "aws-neuronx-tools": "2.32.28.0-526c2b7f6"}
+            "deb": {"aws-neuronx-runtime-lib": "2.36.8.0-bc66b3e06", "aws-neuronx-collectives": "2.36.0.0-b015ace79"}
         },
         "host": {"neuron_driver": "2.30.2.0"},
     }

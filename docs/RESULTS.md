@@ -221,7 +221,7 @@ region.
 
 **Every trn2 number in this section was measured on 25 Nov 2026 from this repository's source** (release 0.2.0 plus the
 serve fixes and [benchmarks/](../benchmarks/README.md) that follow it), with the recipe in `benchmarks/`:
-- the image built from `docker/Dockerfile`: Neuron SDK 2.32 (neuronx-cc 2.27.5334, libtorch-neuronx-lite 2.11.0.1.0.1284, the
+- the image built from `docker/Dockerfile` as of release 0.4.0 (an AWS Neuron SDK 2.32 image as its base): Neuron SDK 2.32 (neuronx-cc 2.27.5334, libtorch-neuronx-lite 2.11.0.1.0.1284, the
   Neuron runtime 2.34.10);
 - the compile cache built from source with `benchmarks/compile.sh` (3 h 55 min on one trn2.48xlarge). Every graph each
   engine loaded was a hit in it;
@@ -340,7 +340,7 @@ With trn2's real acceptance (the `latency` build; about 2.2 accepted tokens per 
 ## The model families on Trainium2
 
 On one trn2.48xlarge, 30 Nov - 1 Dec 2026: Neuron SDK 2.32 (neuronx-cc 2.27.5334, libtorch-neuronx-lite
-2.11.0.1.0.1284), the image from `docker/Dockerfile` on the code of pull request
+2.11.0.1.0.1284), the image from `docker/Dockerfile` as of release 0.4.0 (an AWS Neuron SDK 2.32 image as its base), on the code of pull request
 [#63](https://github.com/RunanywhereAI/trnrt/pull/63) before its review fixes
 ([KNOWN_ISSUES.md](KNOWN_ISSUES.md#verification-status)), real weights at the revisions the code names. Each family runs
 its own build ([CONFIGURATION.md](CONFIGURATION.md)); each graph was compiled ahead of time on host CPUs by the capture
