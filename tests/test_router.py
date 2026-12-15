@@ -691,6 +691,113 @@ def test_a_plain_client_that_disconnects_from_the_router_aborts_its_request_on_t
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("spec", ["2.3", "2.4", "2.4 cancelled in the close"])
+def test_a_stream_cancelled_before_it_starts_releases_its_load_and_its_upstream(spec, monkeypatch):
+    """The client's disconnect can arrive before Starlette first steps the relay: the relay generator then never
+    starts, and its finally (the upstream close and the load decrement) never runs, so the load stayed one higher for
+    good and the engine request ran to max_tokens. Driven straight through the ASGI interface, as a server would: spec
+    2.3 (uvicorn) delivers the disconnect to the response's listener while the response start is still being sent,
+    which cancels the stream before its first step;
+    spec 2.4 has the first send raise OSError (a closed connection); the last case also cancels the request while the
+    upstream close is under way: the close finishes (it is shielded) and the load is released all the same."""
+    import asyncio
+    import json
+    import time
+
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+
+    from trnrt.serve.router import build_router_app
+
+    closed: list[bool] = []
+    upstream_closed: list[bool] = []
+    worker = FastAPI()
+    if spec.endswith("close"):
+        import httpx
+
+        real_aclose = httpx.Response.aclose
+
+        async def slow_aclose(self):
+            await asyncio.sleep(0.5)
+            await real_aclose(self)
+            upstream_closed.append(True)
+
+        monkeypatch.setattr(httpx.Response, "aclose", slow_aclose)
+    spec_version = spec[:3]
+
+    @worker.post("/v1/chat/completions")
+    async def chat():
+        async def tokens():
+            try:
+                for _ in range(400):
+                    yield b'data: {"choices": [{"delta": {"content": "x"}}]}\n\n'
+                    await asyncio.sleep(0.05)
+            finally:
+                closed.append(True)  # the worker's side of the abort: its request is cancelled
+
+        return StreamingResponse(tokens(), media_type="text/event-stream")
+
+    async def disconnect_first(app, raw: bytes) -> None:
+        """One POST whose client is gone before the response is first sent."""
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": spec_version},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(raw)).encode())],
+            "client": ("127.0.0.1", 1),
+            "server": ("127.0.0.1", 80),
+        }
+        sent_body = False
+
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": raw, "more_body": False}
+            if spec_version == "2.3":
+                return {"type": "http.disconnect"}
+            await asyncio.sleep(3600)  # 2.4: no disconnect message, the send fails instead
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if spec_version == "2.4":
+                raise OSError("client disconnected")
+            await asyncio.sleep(3600)  # 2.3: the response start waits on a client that has already gone
+
+        call = asyncio.ensure_future(app(scope, receive, send))
+        if spec.endswith("close"):
+            await asyncio.sleep(0.25)  # inside the upstream close
+            call.cancel()
+        with contextlib.suppress(Exception, asyncio.CancelledError):  # starlette's ClientDisconnect
+            await call
+
+    async def main() -> None:
+        ports = [_free_port() for _ in range(2)]
+        router = Router([f"http://127.0.0.1:{ports[0]}"])
+        servers, tasks = await _start([(worker, ports[0]), (build_router_app(router, poll_s=0), ports[1])])
+        try:
+            app = servers[1].config.app
+            raw = json.dumps({"messages": [{"role": "user", "content": "hi"}], "stream": True}).encode()
+            await disconnect_first(app, raw)
+            deadline = time.monotonic() + 5
+            while (router.load != [0] or not closed) and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert router.load == [0], router.load
+            assert closed == [True]  # the worker's request was aborted, not run to its 400th token
+            if spec.endswith("close"):
+                assert upstream_closed == [True]
+        finally:
+            await _stop(servers, tasks)
+
+    asyncio.run(main())
+
+
 # One conversation in each API that carries one: a long shared system part, then the turns.
 SYSTEM = "You are a coding agent. Environment and file tree follow. " + "src/x.py " * 4500
 TURNS = [

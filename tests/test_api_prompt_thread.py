@@ -134,3 +134,26 @@ def test_another_stream_flows_while_a_prompt_renders(server, monkeypatch):
     assert len(during) >= 20, f"{len(during)} stream events while another prompt rendered for 2 s"
     gap = max(b - a for a, b in pairwise(times) if t0 < b < t1)
     assert gap < 0.5, gap
+
+
+def test_a_completions_text_prompt_is_tokenized_on_the_prompt_thread(server, monkeypatch):
+    """/v1/completions encoded a string prompt on the event loop (~200 ms at 100K tokens, stalling every stream); it is
+    tokenized on the prompt thread, as a chat prompt is, and the ids are the same."""
+    import httpx
+    from transformers import PreTrainedTokenizerFast
+
+    seen: list[str] = []
+    real = PreTrainedTokenizerFast.__call__
+
+    def spy(self, *a, **kw):
+        seen.append(threading.current_thread().name)
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(PreTrainedTokenizerFast, "__call__", spy)
+    body = {"max_tokens": 8, "temperature": 0, "ignore_eos": True}
+    text = httpx.post(server.url + "/v1/completions", json={**body, "prompt": "t5 t17 t42 t99"}, timeout=60)
+    ids = httpx.post(server.url + "/v1/completions", json={**body, "prompt": [5, 17, 42, 99]}, timeout=60)
+    assert text.status_code == 200 and ids.status_code == 200, text.text
+    assert seen == ["trnrt-prompt_0"], seen
+    assert text.json()["usage"]["prompt_tokens"] == 4
+    assert text.json()["choices"][0]["text"] == ids.json()["choices"][0]["text"]
