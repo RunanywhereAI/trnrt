@@ -2175,7 +2175,11 @@ def build_app(
         if isinstance(prompt, list) and prompt and isinstance(prompt[0], int):
             ids = prompt
         elif isinstance(prompt, str):
-            ids = tok(prompt)["input_ids"]
+            # on the prompt thread with its tokenizer, as a chat prompt is: ~200 ms at 100K tokens, which on the event
+            # loop would stall every stream
+            ids = await asyncio.get_running_loop().run_in_executor(
+                prompt_pool, lambda: list(prompt_tok(prompt)["input_ids"])
+            )
         else:
             raise HTTPException(status_code=400, detail="prompt must be a string or a list of token ids")
         # max_tokens defaults to 16, the OpenAI completions API's default

@@ -526,6 +526,100 @@ def test_end_to_end_a_title_request_is_not_pinned_with_its_session():
     asyncio.run(main())
 
 
+def test_route_keyed_says_which_requests_are_side_requests():
+    r = Router(["a", "b"])
+    w, side = r.route_keyed("s", MAIN, True)
+    assert not side
+    assert r.route_keyed("s", MAIN, True) == (w, False)
+    assert r.route_keyed("s", TITLE, False)[1]  # another system prompt, no tools
+    assert r.pick_keyed("s", MAIN, True) == w  # pick_keyed keeps answering with the worker alone
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_end_to_end_a_side_request_keeps_a_failed_over_sessions_way_home(stream):
+    """s1 fails over from worker 0 to 1 and is owed a way home (router.moved) until a main turn completes on 1. A
+    title request sent meanwhile (its own system prompt, no tools) can only go to 1, the one live worker; it is no turn
+    of s1's history, so its completion must not count as one: when worker 0 is back, s1's next main turn goes there."""
+    import httpx
+    import uvicorn
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.responses import StreamingResponse
+
+    from trnrt.serve.router import build_router_app
+
+    async def main() -> None:
+        def worker(i: int) -> FastAPI:
+            app = FastAPI()
+
+            @app.get("/health")
+            async def health():
+                return {"status": "ok"}
+
+            @app.post("/v1/chat/completions")
+            async def chat(req: Request):
+                body = await req.json()
+                if body.get("fail"):  # a turn that does not complete
+                    raise HTTPException(status_code=500, detail="engine error")
+                if body.get("stream"):
+
+                    async def sse():
+                        yield f'data: {{"choices": [{{"delta": {{"content": "w{i}"}}}}]}}\n\n'.encode()
+                        yield b"data: [DONE]\n\n"
+
+                    return StreamingResponse(sse(), media_type="text/event-stream")
+                return {"choices": [{"message": {"role": "assistant", "content": f"w{i}"}}]}
+
+            return app
+
+        ports = [_free_port() for _ in range(3)]
+        router = Router([f"http://127.0.0.1:{p}" for p in ports[:2]])
+        apps = [worker(0), worker(1), build_router_app(router, poll_s=0)]
+        servers = [
+            uvicorn.Server(uvicorn.Config(a, host="127.0.0.1", port=p, log_level="warning"))
+            for a, p in zip(apps, ports)
+        ]
+        tasks = [asyncio.create_task(s.serve()) for s in servers]
+        try:
+            while not all(s.started for s in servers):
+                await asyncio.sleep(0.05)
+            base = f"http://127.0.0.1:{ports[2]}"
+            sysmsg = {"role": "system", "content": "You are a coding agent."}
+            task = {"role": "user", "content": "Fix the parser."}
+            tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
+            async with httpx.AsyncClient(timeout=30) as c:
+
+                async def ask(messages, with_tools, fail=False) -> int:
+                    body = {"model": "glm", "session_id": "s1", "messages": messages, "stream": stream}
+                    if with_tools:
+                        body["tools"] = tools
+                    if fail:
+                        body["fail"] = True
+                    r = await c.post(base + "/v1/chat/completions", json=body)
+                    if fail:
+                        assert r.status_code == 500, r.text
+                        return -1
+                    assert r.status_code == 200, r.text
+                    return int(r.text.split('"w')[1][0] if stream else r.json()["choices"][0]["message"]["content"][1:])
+
+                home = await ask([sysmsg, task], True)
+                router.mark_down(home)
+                await ask([sysmsg, task], True, fail=True)  # failed over, and the turn did not complete there
+                away = 1 - home
+                assert router.sessions["s1"] == away and router.moved["s1"] == [home, 0], router.moved
+                title = await ask([{"role": "system", "content": "Generate a title."}, task], False)
+                assert title == away and router.routed["side"] == 1, router.routed
+                assert router.moved["s1"] == [home, 0], router.moved  # the title request completed there: no turn
+                router.note_ok(home)
+                back = await ask([sysmsg, task, {"role": "assistant", "content": "ok"}], True)
+            assert back == home and router.routed["home"] == 1, (back, router.routed)
+        finally:
+            for s in servers:
+                s.should_exit = True
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(main())
+
+
 def test_a_compaction_without_tools_rekeys_and_keeps_the_pin():
     """A tool-less client: its new history under the same system block (a compaction, a front-truncated history) is a
     re-key, not a side request; another system block is a side request."""

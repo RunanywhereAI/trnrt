@@ -345,9 +345,15 @@ class Router:
         return w
 
     def pick_keyed(self, sid: str, key: tuple | None, tools: bool) -> int:
+        """The worker for a session request (route_keyed)."""
+        return self.route_keyed(sid, key, tools)[0]
+
+    def route_keyed(self, sid: str, key: tuple | None, tools: bool) -> tuple[int, bool]:
         """A session request by its key (sys_hash, first_hash) and tools (see the module docstring): its pin, or a side
         request's least-loaded worker, or a new history re-keyed (re-pinned like a new session when the main agent's
-        tools arrive on a tentative pin)."""
+        tools arrive on a tentative pin). Returns the worker and whether the request is a side request: a side request
+        is not a turn of the session's own history, so its completion must not reach turn_done (a worker that happens
+        to be the failed-over session's new home would drop the way back to the old one)."""
         known = self.keys.get(sid)
         if key is None or known is None or key == known:
             new = sid not in self.sessions
@@ -358,7 +364,7 @@ class Router:
                 self.tentative.add(sid)
             elif tools:
                 self.tentative.discard(sid)
-            return w
+            return w, False
         if tools or key[0] == known[0]:
             self.keys[sid] = key
             self.routed["rekey"] += 1
@@ -366,12 +372,12 @@ class Router:
                 self.tentative.discard(sid)
                 self.sessions.pop(sid, None)
                 self.moved.pop(sid, None)
-            return self.pick_session(sid)
+            return self.pick_session(sid), False
         self.routed["side"] += 1
         w = self.least_loaded()
         if self.log_sessions:
             logger.info("trnrt.router: side request of session %r to worker %s (%s)", sid, w, self.workers[w])
-        return w
+        return w, True
 
     def _session(self, sid: str) -> str:
         """A log line's name for session `sid`: its id only under LOG_SESSIONS_ENV."""
@@ -688,6 +694,23 @@ async def _unless_disconnected(http: Request, aw):
     return task.result()
 
 
+class _Relayed(StreamingResponse):
+    """A relayed stream that calls `release(False)` however its response ends. When the client's disconnect arrives
+    before Starlette first steps the relay, the relay never starts and its finally never runs (the load count and the
+    upstream connection stayed held, and the engine request ran to max_tokens). A BackgroundTask would not cover a
+    server that ends the response with an exception: it runs only after a response that returned."""
+
+    def __init__(self, content, release, **kwargs):
+        super().__init__(content, **kwargs)
+        self._release = release
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._release(False)
+
+
 def build_router_app(router: Router, poll_s: float = 2.0, health_timeout_s: float = 5.0) -> FastAPI:
     # A streaming request holds its connection to the worker until the last token, so the pool's connection cap is a cap
     # on requests in flight at every worker together. httpx's default (Limits(max_connections=100), shared by all hosts)
@@ -958,10 +981,13 @@ def build_router_app(router: Router, poll_s: float = 2.0, health_timeout_s: floa
         # The request's text (json.dumps of its messages, ~6 ms at 1 MB) is computed off the event loop too.
         text, head = await asyncio.to_thread(_request_text_head, path, body) if sid is None else ("", 0)
 
-        async def pick() -> int:
-            return await router.pick_off_loop(text, session=sid, head=head, key=key, tools=tools)
+        async def pick() -> tuple[int, bool]:
+            """The worker, and whether this is a side request of its session (no turn_done: route_keyed)."""
+            if sid is not None:
+                return router.route_keyed(sid, key, tools)
+            return await router.pick_off_loop(text, head=head), False
 
-        w = await pick()
+        w, side = await pick()
         # An unreachable worker, or one that answers 503 (a failed engine refuses every request before it queues it,
         # serve/api.py): note it, re-pick once (a session fails over if it went down).
         for attempt in (0, 1):
@@ -988,7 +1014,7 @@ def build_router_app(router: Router, poll_s: float = 2.0, health_timeout_s: floa
                 router.note_failure(w, hard=isinstance(e, httpx.ConnectError))  # refused: a dead port
                 if attempt == 1 or all(not ok for ok in router.up):
                     raise HTTPException(status_code=503, detail=f"worker {w} unreachable") from e
-                w = await pick()
+                w, side = await pick()
                 continue
             except BaseException:
                 router.load[w] -= 1
@@ -1007,11 +1033,28 @@ def build_router_app(router: Router, poll_s: float = 2.0, health_timeout_s: floa
                 router.note_failure(w, hard=True)
                 if attempt == 1 or all(not ok for ok in router.up):
                     return Response(r.content, status_code=503, media_type=r.headers.get("content-type"))
-                w = await pick()
+                w, side = await pick()
                 continue
             break
+        turn_sid = None if side else sid  # a side request is no turn of the session's history
         if body.get("stream"):
-            ww = w
+            ww, released = w, False
+
+            async def release(done: bool) -> None:
+                """End the stream's hold on its worker, once: from the relay's finally, or, when Starlette never steps
+                the relay (the client went away before the first chunk, so its finally cannot run), from the response.
+                The flag is set first and the counters move in a finally, so a cancellation during the close (the
+                shield lets the close itself finish) cannot leave the load up, and a second call does nothing."""
+                nonlocal released
+                if released:
+                    return
+                released = True
+                try:
+                    await asyncio.shield(resp.aclose())  # closing upstream aborts the request on the worker
+                finally:
+                    router.load[ww] -= 1
+                    if done and resp.status_code == 200:
+                        router.turn_done(turn_sid, ww)
 
             async def relay():
                 done = False
@@ -1020,17 +1063,17 @@ def build_router_app(router: Router, poll_s: float = 2.0, health_timeout_s: floa
                         yield chunk
                     done = True
                 finally:
-                    await resp.aclose()  # closing upstream aborts the request on the worker
-                    router.load[ww] -= 1
-                    if done and resp.status_code == 200:
-                        router.turn_done(sid, ww)
+                    await release(done)
 
-            return StreamingResponse(
-                relay(), status_code=resp.status_code, media_type=resp.headers.get("content-type", "text/event-stream")
+            return _Relayed(
+                relay(),
+                release,
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type", "text/event-stream"),
             )
         router.load[w] -= 1
         if r.status_code == 200:
-            router.turn_done(sid, w)
+            router.turn_done(turn_sid, w)
         return Response(r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
 
     def route(path: str):

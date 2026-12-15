@@ -5,6 +5,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ## [Unreleased]
 
+### Fixed
+
+- Router: a stream whose client went away before the response started kept one request in its worker's load count for
+  good, and its engine request ran to `max_tokens`. The stream is now released however its response ends.
+- Router: a side request (another system prompt, no tools) of a failed-over session counted as a turn there and
+  dropped the session's way back to its first worker. It no longer does.
+- `/v1/completions` tokenizes a string prompt on the prompt thread, as a chat prompt is, not on the event loop.
+
 ## [0.4.0] - 2026-12-01
 
 The model families on Trainium2. Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash ran on a trn2.48xlarge for the first time,
