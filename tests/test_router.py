@@ -711,6 +711,7 @@ def test_a_stream_cancelled_before_it_starts_releases_its_load_and_its_upstream(
 
     closed: list[bool] = []
     upstream_closed: list[bool] = []
+    close_started: list[asyncio.Event] = []
     worker = FastAPI()
     if spec.endswith("close"):
         import httpx
@@ -718,6 +719,8 @@ def test_a_stream_cancelled_before_it_starts_releases_its_load_and_its_upstream(
         real_aclose = httpx.Response.aclose
 
         async def slow_aclose(self):
+            if close_started:
+                close_started[0].set()
             await asyncio.sleep(0.5)
             await real_aclose(self)
             upstream_closed.append(True)
@@ -772,12 +775,14 @@ def test_a_stream_cancelled_before_it_starts_releases_its_load_and_its_upstream(
 
         call = asyncio.ensure_future(app(scope, receive, send))
         if spec.endswith("close"):
-            await asyncio.sleep(0.25)  # inside the upstream close
+            await asyncio.wait_for(close_started[0].wait(), timeout=5)
             call.cancel()
         with contextlib.suppress(Exception, asyncio.CancelledError):  # starlette's ClientDisconnect
             await call
 
     async def main() -> None:
+        if spec.endswith("close"):
+            close_started.append(asyncio.Event())
         ports = [_free_port() for _ in range(2)]
         router = Router([f"http://127.0.0.1:{ports[0]}"])
         servers, tasks = await _start([(worker, ports[0]), (build_router_app(router, poll_s=0), ports[1])])
