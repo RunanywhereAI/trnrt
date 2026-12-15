@@ -1,3 +1,5 @@
+[![Spark](https://spark.entire.vc/badges/runanywhereai-trnrt/spark.svg?style=flat&theme=orange&metric=none)](https://spark.entire.vc/tools/runanywhereai-trnrt?utm_source=github&utm_medium=readme&utm_campaign=badge&utm_content=flat-orange-none)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
