@@ -791,7 +791,9 @@ def test_a_stream_cancelled_before_it_starts_releases_its_load_and_its_upstream(
             raw = json.dumps({"messages": [{"role": "user", "content": "hi"}], "stream": True}).encode()
             await disconnect_first(app, raw)
             deadline = time.monotonic() + 5
-            while (router.load != [0] or not closed) and time.monotonic() < deadline:
+            while (
+                router.load != [0] or not closed or (spec.endswith("close") and not upstream_closed)
+            ) and time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
             assert router.load == [0], router.load
             assert closed == [True]  # the worker's request was aborted, not run to its 400th token
