@@ -1,18 +1,21 @@
 """A chat request's prompt is rendered and tokenized on a worker thread with its own tokenizer (trnrt/serve/api.py
 build_app prompt_pool), not on the event loop: the prompt ids are the ones chat_prompt gives on the engine's tokenizer
-and the greedy output equals a completion over them; and while one chat prompt takes 2 s to render, another request's
-stream keeps arriving (on the loop, its tokens waited the whole 2 s). A tiny random GLM-5.3-Flash-architecture model
+and the greedy output equals a completion over them; and while one chat prompt waits on the worker, another request's
+stream keeps arriving over HTTP. A tiny random GLM-5.3-Flash-architecture model
 (tests/test_glm5_next.py) on CPU, a WordLevel tokenizer whose chat template joins the messages' words (word t<i> is
 token i), served by uvicorn on a local port (Starlette's TestClient hands a streamed body over only once it is
-complete, so it cannot time a stream)."""
+complete, so it cannot show concurrent delivery)."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 import socket
 import threading
 import time
 import types
-from itertools import pairwise
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing
 
 import pytest
 
@@ -95,42 +98,53 @@ def test_another_stream_flows_while_a_prompt_renders(server, monkeypatch):
 
     from trnrt.serve import api
 
-    real, rendering = api.chat_prompt, threading.Event()
+    render, deliveries = api.chat_prompt, api.Run.deliveries
+    rendering, progress = threading.Event(), threading.Event()
+    overlapped = []
 
-    def slow(*a):
+    def slow(*args):
         rendering.set()
-        time.sleep(2.0)
-        return real(*a)
+        # If rendering moves back onto the event loop, no more chunks can reach the client until this expires.
+        overlapped.append(progress.wait(timeout=30))
+        return render(*args)
+
+    async def gated(run):
+        # Let the client receive one chunk before it submits the chat. Hold back the rest until rendering
+        # starts so bytes already in the socket cannot satisfy the check, even on a fast machine.
+        async with aclosing(deliveries(run)) as items:
+            async for item in items:
+                yield item
+                if item[1] and not rendering.is_set():
+                    assert await asyncio.to_thread(rendering.wait, 30), "chat prompt never started rendering"
 
     monkeypatch.setattr(api, "chat_prompt", slow)
-    step = server.engine.step
+    monkeypatch.setattr(api.Run, "deliveries", gated)
+    body = {"prompt": [5, 17, 42, 99], "max_tokens": 64, "temperature": 0, "ignore_eos": True, "stream": True}
 
-    def paced():  # the stream outlasts the render (a tiny model on CPU decodes 500 tokens in well under 2 s)
-        time.sleep(0.01)
-        return step()
+    def chunks(response):
+        for line in response.iter_lines():
+            if line == "data: [DONE]":
+                return
+            if line.startswith("data: "):
+                choice = json.loads(line[6:])["choices"][0]
+                if choice["text"]:
+                    yield choice["text"]
 
-    monkeypatch.setattr(server.engine, "step", paced)
-    times = []
-
-    def stream():
-        body = {"prompt": [5, 17, 42, 99], "max_tokens": 450, "temperature": 0, "ignore_eos": True, "stream": True}
-        with httpx.stream("POST", server.url + "/v1/completions", json=body, timeout=120) as r:
-            times.extend(
-                time.perf_counter() for line in r.iter_lines() if line.startswith("data: ") and line != "data: [DONE]"
-            )
-
-    th = threading.Thread(target=stream)
-    th.start()
-    deadline = time.perf_counter() + 60
-    while len(times) < 5 and time.perf_counter() < deadline:
-        time.sleep(0.01)
-    t0 = time.perf_counter()
-    r = httpx.post(server.url + "/v1/chat/completions", json=CHAT, timeout=60)
-    t1 = time.perf_counter()
-    th.join(timeout=120)
-    assert r.status_code == 200 and rendering.is_set() and t1 - t0 >= 2.0
-    during = [t for t in times if t0 + 0.2 < t < t0 + 1.8]
-    assert times[-1] > t0 + 1.8, (len(times), times[-1] - times[0], times[-1] - t0)
-    assert len(during) >= 20, f"{len(during)} stream events while another prompt rendered for 2 s"
-    gap = max(b - a for a, b in pairwise(times) if t0 < b < t1)
-    assert gap < 0.5, gap
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        httpx.stream("POST", server.url + "/v1/completions", json=body, timeout=60) as stream,
+    ):
+        stream.raise_for_status()
+        text = chunks(stream)
+        assert next(text, None), "stream did not start"
+        chat = pool.submit(httpx.post, server.url + "/v1/chat/completions", json=CHAT, timeout=60)
+        try:
+            for _ in range(20):
+                assert next(text, None), "stream ended before delivering 20 more chunks"
+        finally:
+            progress.set()
+        assert next(text, None), "stream did not continue after the progress check"
+        list(text)  # drain the response before the fixture shuts the server down
+        response = chat.result(timeout=60)
+    assert response.status_code == 200, response.text
+    assert overlapped == [True], "the stream stalled while the chat prompt was rendering"

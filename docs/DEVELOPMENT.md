@@ -14,6 +14,9 @@ interpreter's real path: `make dev PYTHON=/path/to/python3.13`. Without `make`, 
 
 ## Tests
 
+The prompt-thread test holds one chat render until a client has received 20 more chunks from a stream already
+in progress. Its timeout catches a blocked event loop. It does not set a minimum decode rate for the CPU.
+
 The suite runs on CPU, without a NeuronCore, on x86_64 Linux and on macOS. The image's versions are Python 3.13,
 transformers 5.17.0 and tokenizers 0.23.3. In the image:
 
