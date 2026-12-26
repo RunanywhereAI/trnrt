@@ -7,8 +7,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ### Fixed
 
-- The prompt-thread test checks that a stream progresses during another request's prompt render without requiring
-  the host CPU to decode 20 chunks in 1.6 seconds.
+- The prompt-thread test now checks that a stream keeps moving while another request renders its prompt.
+  It no longer requires a minimum CPU decode rate.
 
 ## [0.4.0] - 2026-12-01
 
