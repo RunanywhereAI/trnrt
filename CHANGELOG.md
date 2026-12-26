@@ -5,6 +5,11 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ## [Unreleased]
 
+### Fixed
+
+- The prompt-thread test now checks that a stream keeps moving while another request renders its prompt.
+  It no longer requires a minimum CPU decode rate.
+
 ## [0.4.0] - 2026-12-01
 
 The model families on Trainium2. Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash ran on a trn2.48xlarge for the first time,
