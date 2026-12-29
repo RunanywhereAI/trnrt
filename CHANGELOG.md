@@ -5,6 +5,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ## [Unreleased]
 
+### Fixed
+
+- A tool argument declared through a `$ref`, which is how Pydantic and the MCP SDK write every nested model and integer
+  enum, came back as a string (`"where": "{\"city\": ...}"`) from the GLM and Qwen parsers. References into the tool's
+  own `parameters` are now followed, on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`.
+
 ## [0.4.0] - 2026-12-01
 
 The model families on Trainium2. Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash ran on a trn2.48xlarge for the first time,
