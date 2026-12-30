@@ -12,7 +12,7 @@
 # the setuptools build backend comes from this locked file instead of being
 # fetched unpinned by an isolated build.
 build
-mypy==2.4.1
+mypy==2.5.0
 pre-commit
 setuptools==84.2.1
 twine
