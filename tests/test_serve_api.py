@@ -292,7 +292,8 @@ def test_half_of_an_emoji_is_400_on_every_endpoint(serve, path, body):
     client, eng = serve(PLAIN)
     headers = {"content-type": "application/json"}
     cut = json.dumps(body)  # ASCII: the surrogate goes out as its \\u escape
-    for content in (cut, cut.replace("\\ud", "\\uD")):
+    raw = json.dumps(body, ensure_ascii=False).encode("utf-8", "surrogatepass")  # and here as its own bytes
+    for content in (cut, cut.replace("\\ud", "\\uD"), raw):
         r = client.post(path, content=content, headers=headers)
         assert r.status_code == 400 and "lone surrogate" in r.text, (content, r.status_code, r.text)
     assert eng.added == []  # none reached the engine

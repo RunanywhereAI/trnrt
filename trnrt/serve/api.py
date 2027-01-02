@@ -1675,7 +1675,12 @@ async def _body(http: HTTPRequest) -> dict:
     try:
         text = raw.decode(json.detect_encoding(raw))
         body = json.loads(text)
-    except ValueError:  # json.JSONDecodeError and UnicodeDecodeError
+    except UnicodeDecodeError:  # a surrogate sent as its own bytes, not as an escape, included
+        raise _bad(
+            "the request body is not valid Unicode text: send JSON as UTF-8, with no lone surrogate (half of a character "
+            "such as an emoji)"
+        ) from None
+    except ValueError:  # json.JSONDecodeError
         raise _bad("the request body must be a JSON object") from None
     if not isinstance(body, dict):
         raise _bad("the request body must be a JSON object")

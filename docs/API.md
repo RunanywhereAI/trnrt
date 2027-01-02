@@ -68,9 +68,9 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
   the output; `store` is accepted only as `false` or null, since nothing is kept for later retrieval, and a chat
   request's `modalities` only as `["text"]` or null.
 - Status codes: 400 for a request that cannot be served as sent (a field of the wrong type or out of range, a prompt
-  longer than the context, a chat template variable the template never reads, text cut in the middle
-  of an emoji); 500 for an error inside the engine; 503 once the engine has failed, with the reason on `/health`, and
-  503 for a full queue
+  longer than the context, a chat template variable the template never reads, a lone surrogate in any
+  field, such as half of an emoji); 500 for an error inside the engine; 503 once the engine has failed, with the reason
+  on `/health`, and 503 for a full queue
   ([Scheduling](#scheduling-and-priority)).
 
 ## Scheduling and priority
