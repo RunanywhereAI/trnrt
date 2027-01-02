@@ -448,13 +448,26 @@ def _format(table: dict, name: str, what: str):
 # ---------------------------------------------------------------------------------------
 
 
+def has_lone_surrogate(text: str, value) -> bool:
+    """Whether `value`, parsed from the JSON `text`, holds a lone surrogate: half of a character past U+FFFF, such as an
+    emoji cut in two ("\\ud83d"). JSON can escape one and Python's str can hold it, but UTF-8 cannot, so the tokenizer
+    and the response encoder both raise on it. Only an escape can bring one in, so text without one costs a search."""
+    if not re.search(r"\\u[dD]", text):
+        return False
+    try:
+        json.dumps(value, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
 def template_messages(messages: list, developer_to_system: bool = False) -> list:
     """The request's messages as the chat template takes them: an assistant turn's tool_calls arguments as an object (a
     dict), not the JSON string the OpenAI API carries. GLM's templates write a call key by key from
     `tc.arguments.items()`, and an agent replays its earlier calls, string arguments and all, on every turn. None or
-    "" is {}; a dict is kept; a string is parsed, and one that is not JSON, or is JSON but not an object, becomes {} so that one malformed call in
-    the history does not fail every later turn; an empty tool_calls list is dropped; an entry that is not a function
-    call is refused (ValueError). A malformed string is not refused, since an agent session cannot recover from an error on
+    "" is {}; a dict is kept; a string is parsed, and one that is not JSON, is JSON but not an object, or holds a lone
+    surrogate (has_lone_surrogate) becomes {} so that one malformed call in the history does not fail every later turn;
+    an empty tool_calls list is dropped; an entry that is not a function call is refused (ValueError). A malformed string is not refused, since an agent session cannot recover from an error on
     its own history. New dicts; the request's are left as they were.
 
     developer_to_system: role "developer" (the OpenAI API's successor to "system" for instructions) becomes "system",
@@ -489,7 +502,7 @@ def template_messages(messages: list, developer_to_system: bool = False) -> list
                     parsed = json.loads(a) if isinstance(a, str) else a
                 except ValueError:
                     parsed = None
-                if not isinstance(parsed, dict):
+                if not isinstance(parsed, dict) or (isinstance(a, str) and has_lone_surrogate(a, parsed)):
                     parsed = {}
             calls.append(dict(tc, function=dict(fn, arguments=parsed)))
         m["tool_calls"] = calls

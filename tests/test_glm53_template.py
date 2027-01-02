@@ -137,3 +137,22 @@ def test_values_the_template_honours_are_served(client):
     # What an OpenAI SDK sends by default, tools and all
     r = client.post("/v1/chat/completions", json={**SDK_CHAT, **MSG, "tools": TOOLS})
     assert r.status_code == 200, r.text
+
+
+def test_half_of_an_emoji_in_an_earlier_calls_arguments_does_not_fail_the_session(client):
+    """A tool call's arguments are JSON inside the request's JSON, so a lone surrogate escaped there appears only once
+    they are parsed. It was a 500 from the tokenizer on every later turn; the call now renders with no arguments, as
+    other malformed arguments do (parsers.template_messages). A whole emoji keeps them."""
+
+    def post(arguments: str) -> str:
+        call = {"id": "1", "type": "function", "function": {"name": "get_weather", "arguments": arguments}}
+        history = [*MSG["messages"], {"role": "assistant", "content": "", "tool_calls": [call]}]
+        history.append({"role": "tool", "tool_call_id": "1", "content": "Paris"})
+        r = client.post("/v1/chat/completions", json={"messages": history})
+        assert r.status_code == 200, r.text
+        return _prompt(client)
+
+    client.engine.cfg.max_model_len = 4096
+    none = post("{}")
+    assert post('{"city": "Paris \\ud83d"}') == none
+    assert post('{"city": "Paris \\ud83d\\ude00"}') != none

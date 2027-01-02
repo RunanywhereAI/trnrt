@@ -272,6 +272,35 @@ def test_malformed_tools_and_parallel_tool_calls_are_400(serve):
         assert r.status_code == 200, (neutral_strict, r.text)  # false and null are neutral, not unsupported
 
 
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hello \ud83d"}]}),
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hello"}], "\ude00": 1}),
+        ("/v1/completions", {"prompt": "Hello \ud83d"}),
+        ("/v1/responses", {"input": "Hello \ud83d"}),
+        ("/v1/responses", {"input": "Hello", "metadata": {"k": "\ud83d"}}),  # echoed: failed after the engine ran
+        ("/v1/messages", {"messages": [{"role": "user", "content": "Hello \ud83d"}], "max_tokens": 8}),
+        ("/v1/messages/count_tokens", {"messages": [{"role": "user", "content": "Hello \ud83d"}]}),
+        ("/tokenize", {"prompt": "Hello \ud83d"}),
+        ("/generate", {"text": "Hello \ud83d"}),
+    ],
+)
+def test_half_of_an_emoji_is_400_on_every_endpoint(serve, path, body):
+    """A lone surrogate, as a client sends that cuts a string inside an emoji, was a 500 from whatever encoded it first
+    (the tokenizer or the response). The whole emoji, escaped as a surrogate pair, is served."""
+    client, eng = serve(PLAIN)
+    headers = {"content-type": "application/json"}
+    cut = json.dumps(body)  # ASCII: the surrogate goes out as its \\u escape
+    for content in (cut, cut.replace("\\ud", "\\uD")):
+        r = client.post(path, content=content, headers=headers)
+        assert r.status_code == 400 and "lone surrogate" in r.text, (content, r.status_code, r.text)
+    assert eng.added == []  # none reached the engine
+    if "\\ud83d" in cut:
+        r = client.post(path, content=cut.replace("\\ud83d", "\\ud83d\\ude00"), headers=headers)
+        assert r.status_code == 200, r.text
+
+
 def test_streamed_chat_gives_the_same_message_and_a_usage_chunk_when_asked(serve):
     client, _ = serve(TOOL_TURN)
     body = {
