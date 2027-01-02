@@ -5,6 +5,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Rebuild the comp
 
 ## [Unreleased]
 
+### Fixed
+
+- Text cut in the middle of an emoji (a lone surrogate, `"Hello \ud83d"`) is refused with a 400 that says why, in any
+  field of any endpoint that takes a JSON body. Where the text was encoded it was a 500, from the tokenizer or from
+  encoding the response after the engine had run; in a field that was not, such as `user` or `stop`, it was accepted and
+  is now refused too. In the JSON string of an earlier tool call's `arguments` it makes that call's arguments `{}`, as
+  other malformed arguments there do, so a session can go on.
+
 ## [0.4.0] - 2026-12-01
 
 The model families on Trainium2. Qwen3.8-27B, GLM-5.3 and DeepSeek-V4.1-Flash ran on a trn2.48xlarge for the first time,

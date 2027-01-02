@@ -75,6 +75,7 @@ from .parsers import (
     THINK_OPEN,
     StreamParser,
     chat_finish_reason,
+    has_lone_surrogate,
     parse_full,
     serving_names,
     template_messages,
@@ -1668,13 +1669,26 @@ def chat_prompt(
 
 
 async def _body(http: HTTPRequest) -> dict:
-    """The request's JSON object; 400 for anything else (FastAPI's raw request would answer malformed JSON 500)."""
+    """The request's JSON object; 400 for anything else (FastAPI's raw request would answer malformed JSON 500), and for
+    text with a lone surrogate in any field (has_lone_surrogate), which raised wherever it was first encoded."""
+    raw = await http.body()
     try:
-        body = await http.json()
-    except ValueError:  # json.JSONDecodeError and UnicodeDecodeError
+        text = raw.decode(json.detect_encoding(raw))
+        body = json.loads(text)
+    except UnicodeDecodeError:  # a surrogate sent as its own bytes, not as an escape, included
+        raise _bad(
+            "the request body is not valid Unicode text: send JSON as UTF-8, with no lone surrogate (half of a character "
+            "such as an emoji)"
+        ) from None
+    except ValueError:  # json.JSONDecodeError
         raise _bad("the request body must be a JSON object") from None
     if not isinstance(body, dict):
         raise _bad("the request body must be a JSON object")
+    if has_lone_surrogate(text, body):
+        raise _bad(
+            "the request holds text that is not valid Unicode: a lone surrogate (\\ud800 to \\udfff), which is half of a "
+            "character such as an emoji; send the whole character, or leave it out"
+        )
     return body
 
 
